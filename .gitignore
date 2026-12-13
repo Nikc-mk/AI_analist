@@ -21,3 +21,4 @@ opencode.jsonc
 .venv/
 __pycache__/
 node_modules/
+bench/private/
