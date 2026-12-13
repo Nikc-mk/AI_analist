@@ -1,11 +1,6 @@
-# Корпоративная модель, рабочая карта и результаты аудита
+# Исходная модель, выгрузки и локальные данные
 *.bim
 *.tmdl
-knowledge/cube_map.md
-cube_map.draft.md
-checks.dax
-readiness.md
-audit/
 data/
 reports/
 logs/
