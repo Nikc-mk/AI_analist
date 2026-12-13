@@ -1,0 +1,28 @@
+# Корпоративная модель, рабочая карта и результаты аудита
+*.bim
+*.tmdl
+knowledge/cube_map.md
+cube_map.draft.md
+checks.dax
+readiness.md
+audit/
+data/
+reports/
+logs/
+*.db
+*.db-*
+*.sqlite*
+
+# Локальные подключения и окружение
+.env
+.env.*
+!.env.example
+opencode.json
+opencode.jsonc
+.opencode/opencode.json
+.opencode/opencode.jsonc
+*.pem
+*.key
+.venv/
+__pycache__/
+node_modules/
