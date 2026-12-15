@@ -153,21 +153,38 @@ def report(data,start,end,plan,stats):
 
 @mcp.tool()
 def demo(group:int, stats:bool=True,
-         view:Literal["trend","summary","sku","cab","warehouse","daily","year","finance","traffic","ads","balance","inventory","funnel"]="trend",
-         sku:int=0,cab:int=0,brand:int=0) -> dict:
+         view:Literal["trend","summary","sku","cab","warehouse","daily","year","finance","traffic","ads","balance","inventory","funnel","bim","catalog"]="trend",
+         sku:int=0,cab:int=0,brand:int=0,dimensions:list[str]|None=None,measures:list[str]|None=None) -> dict:
     """Synthetic DuckDB only. Groups 31..40: summary (default) or daily only. Groups 1..30:
-    trend: 84 days for group; sku: top changes; inventory/funnel: one sku.
+    catalog: exact BIM identifiers. bim: use dimensions and measures from catalog within group.
+    trend: 84 days for group; sku: Товар_Но; inventory/funnel: one Товар_Но.
     finance/traffic/ads/balance: weekly BIM measures, fractions; optional sku/cab/brand filters.
     Week 0: 1–7 June 2026, 1: 8–14 June 2026. year: 364 days earlier."""
     import duckdb
     if not 1<=group<=40:
         raise ValueError("group=1..40")
+    if view!="bim" and (dimensions or measures):
+        raise ValueError("Именованные запросы требуют view=bim")
+    if view=="catalog":
+        from bench.server import bim_catalog
+        return {"source":"DEMO",**bim_catalog()}
+    if view=="bim":
+        if group>30:
+            raise ValueError("Для отдельных портфелей 31–40 используй summary или daily")
+        from bench.server import bim_query, rows as query_rows
+        from bench.bim_names import named_row
+        scope, = query_rows("SELECT market,category FROM segments WHERE g=?",[group])
+        filters = named_row(scope|{k:v for k,v in dict(sku=sku,cab=cab,brand=brand).items() if v})
+        return {"source":"DEMO","group":group,"filters":filters,
+                "result":bim_query(dimensions or [],measures or [],filters)}
     if group>30 and view=="trend":
         view="summary"
     if view!="trend":
-        from bench.server import detail
-        return {"source":"DEMO","group":group,"view":view,"sku":sku,"cab":cab,"brand":brand,
-                "result":detail(group,view,sku,cab,brand)}
+        from bench.server import bim_detail
+        from bench.bim_names import named_row
+        filters = named_row({k:v for k,v in dict(sku=sku,cab=cab,brand=brand).items() if v})
+        return {"source":"DEMO","group":group,"view":view,"filters":filters,
+                "result":bim_detail(group,view,sku,cab,brand)}
     if sku or cab or brand:
         raise ValueError("trend доступен только на уровне группы")
     end = date(2026,6,14)
@@ -178,7 +195,7 @@ def demo(group:int, stats:bool=True,
                           [group,start,end]).fetchall()
     data = {"columns":["Календарь[Дата]",*[f"[{k}]" for k in FIELDS]],
             "rows":rows,"row_count":len(rows),"truncated":False}
-    return {"source":"DEMO","group":group,**report(data,start,end,False,stats)}
+    return {"source":"DEMO","group":group,"measures":FIELDS,**report(data,start,end,False,stats)}
 
 
 @mcp.tool()

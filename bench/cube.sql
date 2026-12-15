@@ -30,11 +30,18 @@ FROM calendar;
 
 -- Dedicated dimension members for plans prevent fan-out to individual products/accounts.
 CREATE VIEW "Справочник товар" AS
+WITH members AS (
 SELECT 'I'||sku dim_key, sku::VARCHAR "Товар_Но", 'Товар '||sku "Наименование товара",
        'Бренд '||brand "Бренд", 'P'||category "ПЛАН код", 'M'||((category+1)//2) "МАКРО код",
        CASE WHEN pos>95 THEN 'Вывод' WHEN pos>90 THEN 'Новинка' ELSE 'Активный' END "Жизненный цикл"
 FROM catalog
-UNION ALL SELECT DISTINCT 'P'||category,NULL,NULL,NULL,'P'||category,'M'||((category+1)//2),NULL FROM catalog;
+UNION ALL SELECT DISTINCT 'P'||category,NULL,NULL,NULL,'P'||category,'M'||((category+1)//2),NULL FROM catalog
+)
+SELECT *, 'План '||"ПЛАН код" AS "ПЛАН название",
+       'Макро '||"МАКРО код" AS "МАКРО название",
+       "ПЛАН название"||' ('||"ПЛАН код"||')' AS "ПЛАН название (ПЛАН код)",
+       "МАКРО название"||' ('||"МАКРО код"||')' AS "МАКРО название (МАКРО код)"
+FROM members;
 
 CREATE VIEW "Справочник кабинеты" AS
 SELECT DISTINCT 'A'||cab dim_key, market "Маркетплейс", 'Кабинет '||cab "Кабинет",

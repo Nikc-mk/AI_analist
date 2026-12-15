@@ -4,6 +4,7 @@ from pathlib import Path
 
 import duckdb
 from measures import GROUPS, PLAN
+from bim_names import DIMENSIONS, FIELDS, METRICS, field
 
 ROOT = Path(__file__).resolve().parent
 
@@ -16,13 +17,21 @@ def check(db, model):
     columns = {t["name"]:{c["name"] for c in t.get("columns",[])} for t in model["tables"]}
     measures = {m["name"] for t in model["tables"] for m in t.get("measures",[])}
     implemented = set(PLAN).union(*GROUPS.values())
-    if implemented-measures:
-        raise ValueError(f"Меры вне BIM: {implemented-measures}")
+    model_measures = {m["name"] for t in model["tables"] if t["name"]=="Меры" for m in t["measures"]}
+    unknown = (implemented | set(METRICS.values()))-model_measures
+    if unknown:
+        raise ValueError(f"Меры вне таблицы Меры: {unknown}")
+    for table,column in FIELDS.values():
+        if column not in columns.get(table,set()):
+            raise ValueError(f"Срез вне BIM: '{table}'[{column}]")
     total = 0
     for table in columns.keys()-{"Меры"}:
         fields = {r[0] for r in db.execute(f"DESCRIBE {quote(table)}").fetchall()}
         if fields-columns[table]:
             raise ValueError(f"{table}: нет в BIM {fields-columns[table]}")
+        required = {col for k,(t,col) in FIELDS.items() if t==table and field(k) in DIMENSIONS}
+        if required-fields:
+            raise ValueError(f"Обнови стенд: {table} не содержит {required-fields}")
         total += len(fields)
     dimensions = set()
     for link in model["relationships"]:

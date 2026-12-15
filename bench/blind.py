@@ -6,9 +6,15 @@ from pathlib import Path
 import time
 
 import blind_data
+from bim_names import METRICS, field
 import run
 
-PROMPT = """
+PROMPT = f"""
+Ключи пар — технические ссылки. sku = {field('sku')}, cab = {field('cab')};
+составной ключ предложения = {field('market')} / {field('scheme')} / {field('sku')}.
+Имена мер BIM: {json.dumps(METRICS,ensure_ascii=False)}.
+promo = {field('promo')}. Остальные показатели — расчёты стенда, не меры BIM.
+""" + """
 Разбери каждый независимый учебный портфель. Каждая пара = [01–07,08–14 июня] 2026 г.
 all.gp — суммарная ВП в ₽; prior_year — аналогичные недели годом ранее. SKU и кабинеты —
 детали, не прибавляй их к итогу. Цена и удельная себестоимость — на конец недели.

@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import bim_names
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -19,7 +20,8 @@ SKILLS = {
     "critic": ["analytics-superpowers","data-validation","hypothesis-testing"],
 }
 CONTRACT = """
-Данные учебные. g — номер группы площадка × категория. 0 и 1 — недели 01–07 и 08–14 июня 2026.
+Данные учебные. g — 'Справочник кабинеты'[Маркетплейс] × 'Справочник товар'[ПЛАН код].
+category=N означает ПЛАН код PN; sku = 'Справочник товар'[Товар_Но]. 0 и 1 — недели 01–07 и 08–14 июня 2026.
 gp=ВП=оборот−себестоимость, руб.; delta=gp1−gp0 всей группы, не сумма убытка SKU.
 units — продажи до возвратов, qty после, impressions — показы. day_count — загруженные дни второй недели.
 Для одного sku из view=sku проверь view=inventory и view=funnel (показы → клики → корзина → заказ → продажи).
@@ -161,13 +163,14 @@ def draft(final,by_id):
     for r in final:
         group = by_id[r["g"]]
         label = "Проверить" if r["problem"] else "Контроль"
-        lines.append(f"## {label}: {group['market']}, категория {group['category']} ({r['cause']})")
+        scope = bim_names.label(group["market"],group["category"],r["g"]>30)
+        lines.append(f"## {label}: {scope} ({r['cause']})")
         if group["day_count"]<7:
             lines.append("Неполная загрузка: вывод о размере потери отложен.")
         elif r["delta"]!=group["gp1"]-group["gp0"]:
             lines.append("Расхождение с кубом: кейс требует ручной проверки.")
         else:
-            lines.extend([f"Изменение ВП: {r['delta']:+,} ₽.",r["evidence"],r["action"]])
+            lines.extend([f"Δ [{bim_names.GP}]: {r['delta']:+,} ₽.",r["evidence"],r["action"]])
         lines.append("")
     return "\n\n".join(lines)
 

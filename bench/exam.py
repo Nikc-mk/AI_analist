@@ -90,7 +90,7 @@ def preview(report):
             result = case[role]
             a = result["answer"]
             lines.extend([f"## {case['g']}:{role} — {a['cause']}",
-                          f"SKU: {a.get('sku')} · ΔВП: {a['delta']} · Проблема: {a['problem']}",
+                          f"'Справочник товар'[Товар_Но]: {a.get('sku')} · Δ [Прибыль валовая факт API, руб]: {a['delta']} · Проблема: {a['problem']}",
                           f"Вклады: `{a.get('factors')}`",a["evidence"],
                           f"Альтернатива: {a.get('alternative')}. Ссылки: `{a.get('proof')}`, `{a.get('test')}`.",
                           f"Действие: {a['action']}. Ответственный: {a.get('owner')}.",

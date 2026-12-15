@@ -9,6 +9,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 import blind_data
+import bim_names
 import run
 
 
@@ -67,7 +68,7 @@ async def initial(call,r,events):
         if sku:
             choices += ["inventory","funnel","terms"]
         hints = {k:r[k] for k in ("worst_offer_delta","worst_offer_gp","gap_mtd","revenue_change")}
-        label = f"{r['market']} · категория {r['category']}"
+        label = bim_names.label(r["market"],r["category"])
     else:
         pairs = list(zip(summary[::2],summary[1::2],strict=True))
         if not pairs or any((a["week_id"],b["week_id"])!=(0,1) or
@@ -81,7 +82,7 @@ async def initial(call,r,events):
         sku = 0
         choices = ["offers","inventory","funnel","ads","returns","rating"]
         hints = {k:r[k] for k in ("worst_offer_delta","capital0","capital1","ads0","ads1")}
-        label = f"{r['market']} · портфель {g}"
+        label = bim_names.label(r["market"],g,True)
     if actual!=gp:
         raise ValueError("Оборот минус себестоимость не совпадает с итогом")
     valid = days==[7,7]
@@ -169,6 +170,10 @@ async def replay(case,events):
         logged.append(event)
         return event["rows"]
     original = await initial(read,matches[0],logged)
+    # Historical JSON files keep their original labels. Only migrate a verified match.
+    legacy = f"{matches[0]['market']} · "+(f"портфель {g}" if g>30 else f"категория {matches[0]['category']}")
+    if case["label"]==legacy:
+        case["label"] = original["label"]
     if len(logged)!=len(refs)-1 or any(case[k]!=original[k] for k in original if k!="refs"):
         raise ValueError("Карточка не соответствует первичным данным")
     if "slices" not in case:

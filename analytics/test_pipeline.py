@@ -51,12 +51,22 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         params = StdioServerParameters(command=sys.executable,args=[str(server.HERE/"server.py")])
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
             await client.initialize()
+            request = {"group":1,"view":"bim","dimensions":["'Справочник товар'[Бренд]"],
+                       "measures":["Прибыль валовая факт API, руб"]}
+            response = await client.call_tool("demo",request)
+            self.assertFalse(response.isError,response.content)
+            result = response.structuredContent or json.loads(response.content[0].text)
+            self.assertEqual(result["filters"]["'Справочник товар'[ПЛАН код]"],"P1")
+            self.assertIn("'Справочник товар'[Бренд]",result["result"][0])
+            self.assertIn("Прибыль валовая факт API, руб",result["result"][0])
             response = await client.call_tool("demo",{"group":31,"view":"summary"})
             self.assertFalse(response.isError,response.content)
             paired = (response.structuredContent or json.loads(response.content[0].text))["result"]
-            self.assertEqual([r["week_id"] for r in paired],[0,1,0,1])
+            self.assertEqual([r["стенд: период"] for r in paired],[0,1,0,1])
             for row in paired:
-                self.assertEqual(row["gp_less_ads"],row["revenue"]-row["cogs"]-row["ads"])
+                self.assertIn("'Справочник товар'[Товар_Но]",row)
+                self.assertEqual(row["стенд: ВП за вычетом рекламы"],
+                                 row["Оборот факт API, руб"]-row["Себестоимость факт API, руб"]-row["Расходы по РК"])
             # At most one group is incomplete, regardless of seed.
             for g in (1,2):
                 res = await client.call_tool("demo",{"group":g})

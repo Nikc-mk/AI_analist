@@ -15,7 +15,7 @@ import run
 
 
 def build(root,seed):
-    for name in ("generate.py","advanced.py","server.py","cube.sql","measures.py"):
+    for name in ("generate.py","advanced.py","server.py","cube.sql","measures.py","bim_names.py"):
         shutil.copy(run.ROOT/name,root)
     subprocess.run([sys.executable,"generate.py",str(seed)],cwd=root,check=True)
     # Change monetary magnitudes per portfolio, keeping both periods and the plan comparable.

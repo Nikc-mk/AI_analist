@@ -5,9 +5,11 @@ from typing import Literal
 import duckdb
 if __package__:
     from . import advanced
+    from .bim_names import DIMENSIONS, MEASURES, PLAN_SCOPE, named_row, query
     from .measures import weekly
 else:
     import advanced
+    from bim_names import DIMENSIONS, MEASURES, PLAN_SCOPE, named_row, query
     from measures import weekly
 from mcp.server.fastmcp import FastMCP
 
@@ -24,7 +26,7 @@ def rows(sql, args=()):
 
 @mcp.tool()
 def scan(complex_cases:bool=False) -> list[dict]:
-    """All 30 groups. g=market/category key. GP in RUB, previous/current weeks, MTD plan gap. Check days first."""
+    """Compact exam protocol. g = Маркетплейс × ПЛАН код. Use bim_scan for original names."""
     if complex_cases:
         return advanced.scan(rows)
     return rows("""
@@ -161,6 +163,35 @@ def detail(g: int, view: View = "summary", sku: int = 0, cab: int = 0, brand: in
         result[0].update(rows("""SELECT sum(plan_gp) plan_gp_mtd,sum(plan_revenue) plan_revenue_mtd
              FROM plans WHERE g=? AND d>=DATE '2026-06-01'""",[g])[0])
     return result
+
+
+@mcp.tool()
+def bim_catalog() -> dict[str,list[str]]:
+    """Допустимые имена полей и мер для bim_query."""
+    return dict(dimensions=sorted(DIMENSIONS),measures=sorted(MEASURES),plan_scope=sorted(PLAN_SCOPE))
+
+
+@mcp.tool()
+def bim_query(dimensions:list[str], measures:list[str], filters:dict[str,str]|None=None) -> list[dict]:
+    """Срез за недели 01–07 и 08–14 июня 2026. Только имена из bim_catalog.
+    Например, dimensions=["'Справочник товар'[ПЛАН код]"], measures=["Прибыль валовая факт API, руб"],
+    filters={"'Справочник кабинеты'[Маркетплейс]":"WB"}. Проценты — доли. Лимит 500 строк."""
+    return query(rows,dimensions,measures,filters)
+
+
+@mcp.tool()
+def bim_scan(complex_cases:bool=False) -> list[dict]:
+    """Сигналы по Маркетплейс × ПЛАН код. Периоды 0/1: 01–07 и 08–14 июня 2026."""
+    return [named_row(r,complex_cases) for r in scan(complex_cases)]
+
+
+@mcp.tool()
+def bim_detail(g:int, view:View="summary", sku:int=0, cab:int=0, brand:int=0) -> list[dict]:
+    """Имена BIM. g = ID сценария; sku = Товар_Но, cab = номер Кабинета, brand = номер Бренда.
+    Периоды 0/1: 01–07 и 08–14 июня 2026. Меры % — доли. «стенд:» — вне BIM.
+    Базовые срезы: sku, cab, brand, warehouse, daily, year, finance, traffic, ads, balance.
+    Сценарии 31–40: summary, daily, offers, inventory, funnel, ads, returns, rating."""
+    return [named_row(r,g>30) for r in detail(g,view,sku,cab,brand)]
 
 
 if __name__=="__main__":
