@@ -19,6 +19,8 @@ opencode.jsonc
 *.pem
 *.key
 .venv/
+.venv-analytics/
+analytics/ssas.local.json
 __pycache__/
 node_modules/
 bench/private/

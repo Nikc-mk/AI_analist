@@ -1,0 +1,7 @@
+{
+  "python": "/mnt/c/AI-Analyst/ssas/.venv/Scripts/python.exe",
+  "server": "ssas.example.invalid",
+  "catalog": "REPLACE_ME",
+  "validated": false,
+  "returns_validated": false
+}

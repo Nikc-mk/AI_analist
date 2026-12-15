@@ -1,0 +1,10 @@
+duckdb==1.5.6
+mcp==1.30.0
+polars==2.2.0
+ruptures==1.1.10
+statsmodels==0.15.0
+pyod==2.1.0
+great-expectations==1.25.0
+evidently==0.7.23
+pandas==2.3.3
+dowhy==0.14
