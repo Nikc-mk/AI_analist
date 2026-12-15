@@ -26,6 +26,8 @@ python3 -m venv .venv
 
 ## Получить учебное письмо
 
+Для корпоративной Qwen см. [запуск стенда с Qwen](QWEN-START.md) и [шаблон провайдера OpenCode V2](opencode.qwen.example.json).
+
 Нужны OpenCode V2 и настроенная модель. Посмотри доступные идентификаторы через `opencode models`. Замени пример после `--model`, если он недоступен.
 
 ```bash
