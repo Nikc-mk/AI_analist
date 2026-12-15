@@ -12,6 +12,7 @@ from mcp.client.stdio import stdio_client
 
 ROOT = Path(__file__).resolve().parent
 PRIVATE = ROOT / "private"
+DEFAULT_MODEL = "openai/gpt-5.6-luna"
 SKILLS = {
     "manager": ["analytics-superpowers","financial-impact"],
     "analyst": ["analytics-superpowers","root-cause-analysis","inventory-analysis","financial-impact"],
@@ -173,7 +174,7 @@ def draft(final,by_id):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--model",default="opencode/deepseek-v4.1-flash-free")
+    p.add_argument("--model",default=DEFAULT_MODEL)
     p.add_argument("--quick",action="store_true",help="Три группы вместо полного набора")
     p.add_argument("--compare",action="store_true",help="Парный тест без скиллов и с методиками проекта")
     p.add_argument("--advanced",action="store_true",help="10 отдельных портфелей со сложными ситуациями")

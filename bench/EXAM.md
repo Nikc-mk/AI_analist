@@ -10,7 +10,7 @@
 # Пробный экзамен одного портфеля (при seed 42 — три фактора)
 .venv/bin/python bench/exam.py --variant skills --group 34
 
-# Все 21 ситуации, три конфигурации, по умолчанию DeepSeek Flash
+# Все 21 ситуации, три конфигурации, по умолчанию GPT-5.6 Luna
 .venv/bin/python bench/exam.py --variant all
 ```
 

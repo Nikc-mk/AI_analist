@@ -190,7 +190,7 @@ def main():
     mode.add_argument("--offline",action="store_true")
     mode.add_argument("--review",type=Path)
     mode.add_argument("--variant",choices=["baseline","skills","python","all"])
-    cli.add_argument("--model",default="opencode/deepseek-v4.1-flash-free")
+    cli.add_argument("--model",default=run.DEFAULT_MODEL)
     cli.add_argument("--group",type=int)
     args = cli.parse_args()
     if args.review:
