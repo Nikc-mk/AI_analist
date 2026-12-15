@@ -15,6 +15,8 @@ FORM = """
 sku — номер товара предложения с минимальной ΔВП (при равенстве меньший SKU;
 для затоваривания — товар с ростом запаса; для планового, сезонного, нормального и неполного случая null).
 factors — объект с целыми рублями volume, price, cost, returns. Сначала по предложениям,
+в JSON помести только плоскую сумму без вложенных объектов. В proof и test второй элемент
+строго равен фильтру sku запроса (ноль при отсутствии фильтра), не номеру товара из ответа.
 затем сумма. volume=(units1-units0)*маржа0, price=units1*Δцены, cost=-units1*Δсебестоимости,
 returns=-возвраты*маржа0. При неполной неделе delta и factors строго null.
 Для групп 1–30 доступен lab_detail(view="drivers"): изменившиеся предложения по одинаковой марже0,
@@ -157,9 +159,17 @@ def examine(signals,args,variant):
                 case["helper"] = rubric.bridge(g)
                 prompt += "\nРасчёт Python по предложениям: "+json.dumps(case["helper"])
             for role in ("analyst","critic"):
-                result = run.ask(role,prompt,args.model,log,variant!="baseline")
-                run.validate(result,[g])
-                case[role] = dict(answer=result[0],trace=log[-1]["trace"])
+                try:
+                    result = run.ask(role,prompt,args.model,log,variant!="baseline")
+                    run.validate(result,[g])
+                    case[role] = dict(answer=result[0],trace=log[-1]["trace"])
+                except (ValueError,TypeError,KeyError,RuntimeError) as error:
+                    if isinstance(error,RuntimeError) and not str(error).startswith("Нарушен контракт JSON"):
+                        raise
+                    case[role] = dict(answer=dict(g=g,cause="invalid",problem=None,delta=None,
+                                      evidence="Нарушен формат ответа",action="Нет рекомендации"),
+                                      trace=log[-1]["trace"],format_error=str(error)[:400])
+                    result = [case[role]["answer"]]
                 prompt += "\nОтвет аналитика: "+json.dumps(result,ensure_ascii=False)
                 dump(path,report)
         # No expected answers in prompts, MCP or helper.
@@ -170,6 +180,9 @@ def examine(signals,args,variant):
             for role in ("analyst","critic"):
                 result = case[role]
                 result["grade"] = rubric.grade(result["answer"],case["reference"],result["trace"])
+                if "format_error" in result:
+                    result["grade"].update(auto=0,points=dict.fromkeys(result["grade"]["points"],0),
+                                           critical=["invalid_format"],complete=False)
                 form[f"{g}:{role}"] = dict(hash=digest(result["answer"]),recommendation=None,
                                           report=None,unsupported_claim=None,comment="")
         summarize(report)

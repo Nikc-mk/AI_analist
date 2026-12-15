@@ -31,6 +31,17 @@ class ExamTests(unittest.TestCase):
         self.assertEqual(set(result["critical"]),{"factor:price","factor:cost"})
         self.assertFalse(result["complete"])
 
+    def test_nested_totals_and_other_observed_fields(self):
+        totals = self.answer["factors"]
+        self.answer.update(factors=dict(total=totals,offers={"a":totals.copy()}),
+                           proof=["summary",0,1,"price",950],alternative="stock",
+                           test=["summary",0,1,"empty_days",0])
+        self.assertEqual(self.grade()["auto"],90)
+        self.answer["factors"]["offers"]["a"]["price"] = 0
+        self.assertIn("offer_totals",self.grade()["critical"])
+        self.answer["test"][1] = self.gold["sku"]
+        self.assertIn("test:unobserved",self.grade()["flags"])
+
     def test_fabricated_or_unobserved(self):
         self.answer["proof"][-1] = 900
         self.assertIn("proof",self.grade()["critical"])

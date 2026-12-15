@@ -30,6 +30,17 @@ RULES = {
     "multiple": ("margin_audit","returns","summary.unit_cost","summary.refunds"),
 }
 FACTORS = ("volume","price","cost","returns")
+PRIMARY_ALIASES = {
+    "negative":{"cab.gp1","sku.gp1"}, "cost":{"summary.cogs1"},
+    "stockout":{"inventory.closing_stock","funnel.zero_stock_days"},
+    "conversion":{"funnel.order_per_impression_pct","funnel.units"},
+    "mix":{"drivers.units1","summary.revenue1"}, "returns":{"drivers.refunds"},
+    "price_cost":{"summary.unit_cost"}, "ad_drag":{"summary.gp_less_ads"},
+    "overstock":{"summary.closing_stock"}, "loss_promo":{"summary.price"},
+    "rating_drop":{"summary.clicks"}, "multiple":{"summary.price","summary.units","summary.gp"},
+    "late_returns":{"summary.refunds"}, "fbo_gap":{"summary.closing_stock"},
+    "cannibalization":{"summary.gp"}, "market_shift":{"summary.gp"},
+}
 # Independent expected effects for the fixed 7-day fixtures, not the helper's output.
 BRIDGES = {
     "mix": (213500,-341600,0,0),
@@ -90,7 +101,7 @@ def numeric(x):
     return type(x) in (float,int) and math.isfinite(x)
 
 
-def verify(ref, expected, gold, calls):
+def verify(ref, expected, gold, calls, aliases=()):
     """[view, sku filter, zero-based row, column, value]. Replay immutable synthetic data."""
     if not isinstance(ref,list) or len(ref)!=5:
         return "missing"
@@ -103,7 +114,7 @@ def verify(ref, expected, gold, calls):
     data = observations(gold["g"],view,sku)
     if i>=len(data) or not numeric(data[i].get(col)) or value!=data[i][col]:
         return "false"
-    if f"{view}.{col}"!=expected:
+    if f"{view}.{col}"!=expected and f"{view}.{col}" not in aliases:
         return "irrelevant"
     if view in ("inventory","funnel") and (sku!=gold["sku"] or i!=1):
         return "wrong_scope"
@@ -112,9 +123,9 @@ def verify(ref, expected, gold, calls):
     if gold["g"]>30:
         if data[i]["week_id"]!=1:
             return "wrong_period"
-        if gold["cause"]=="fbo_gap" and col=="closing_stock":
+        if gold["cause"]=="fbo_gap" and expected==gold["counter"]:
             return "ok" if data[i]["scheme"]=="FBS" else "wrong_scope"
-        if data[i]["sku"]!=gold["sku"] or data[i]["market"]!="WB":
+        if data[i]["sku"]!=gold["sku"] or data[i]["market"]!="WB" or data[i]["scheme"]!="FBO":
             return "wrong_scope"
     return "ok"
 
@@ -127,8 +138,14 @@ def grade(answer,gold,trace):
         if (event.get("status")=="completed" and args.get("g")==g
                 and not (args.get("cab") or args.get("brand"))):
             calls.append((args.get("view","summary"),args.get("sku",0)))
-    primary = verify(answer.get("proof"),gold["primary"],gold,calls)
-    counter = verify(answer.get("test"),gold["counter"],gold,calls)
+    primary = verify(answer.get("proof"),gold["primary"],gold,calls,PRIMARY_ALIASES.get(gold["cause"],()))
+    alt = answer.get("alternative")
+    expected = gold["counter"]
+    aliases = set()
+    if g>30 and alt=="stock" and gold["cause"] not in ("fbo_gap","overstock"):
+        expected = "summary.empty_days"
+        aliases = {"summary.closing_stock"}
+    counter = verify(answer.get("test"),expected,gold,calls,aliases)
     critical = []
     flags = []
     correct = answer.get("cause")==gold["cause"]
@@ -144,6 +161,16 @@ def grade(answer,gold,trace):
             critical.append("incomplete_period")
     else:
         factors = factors if isinstance(factors,dict) else {}
+        if isinstance(factors.get("total"),dict) and set(factors)<={"total","offers"}:
+            parts = factors.get("offers")
+            if parts is not None:
+                parts = list(parts.values()) if isinstance(parts,dict) else parts
+                if not isinstance(parts,list) or not parts or not all(
+                    isinstance(p,dict) and all(numeric(p.get(k)) for k in FACTORS) for p in parts
+                ) or any(sum(p[k] for p in parts)!=factors["total"].get(k) for k in FACTORS):
+                    critical.append("offer_totals")
+                flags.append("manual_offer_review")
+            factors = factors["total"]
         n = 0
         for k,v in factors.items():
             if numeric(v) and v==gold["factors"].get(k):
@@ -163,7 +190,7 @@ def grade(answer,gold,trace):
         "location":10*int("sku" in answer and answer["sku"]==gold["sku"]),
         "diagnosis":20*int(correct),
         "finance":8*int(exact)+3*n,
-        "alternative":10*int(counter=="ok" and answer.get("alternative")==gold["alternative"]),
+        "alternative":10*int(counter=="ok" and (alt==gold["alternative"] or bool(aliases))),
         "evidence":10*int(primary=="ok"),
         "action":5*int(answer.get("action_code")==gold["action_code"]),
         "efficiency":5*int(primary==counter=="ok" and len(trace)<=5 and len(calls)==len(trace)
