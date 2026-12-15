@@ -19,6 +19,10 @@ async def check(groups,call,private):
         for k in ("0","1"):
             if s["revenue"+k]-s["cogs"+k]!=r["gp"+k]:
                 raise ValueError(f"Расхождение итогов g={g}")
+            if s["units"+k]-s["refunds"+k]!=s["qty"+k]:
+                raise ValueError(f"Расхождение возвратов g={g}")
+        if s["plan_gp_mtd"]-s["gp0"]-s["gp1"]!=r["gap_mtd"]:
+            raise ValueError(f"Расхождение плана g={g}")
         delta = r["gp1"]-r["gp0"]
         if r["day_count"]<7:
             cause,delta = "incomplete",None
@@ -43,9 +47,18 @@ async def check(groups,call,private):
         else:
             top = (await detail("sku"))[0]
             days = await detail("daily",top["sku"])
+            inv = await detail("inventory",top["sku"])
+            funnel = await detail("funnel",top["sku"])
+            if inv[1]["closing_stock"]!=days[-1]["stock"] or funnel[1]["gp"]!=top["gp1"]:
+                raise ValueError("Расхождение с детализацией SKU")
             if len(days)==14 and all(d["stock"]==0 for d in days[-7:]):
+                if inv[1]["zero_stock_days"]!=7 or inv[1].get("potential_gp_rub")!=-delta:
+                    raise ValueError("Не совпала контрольная оценка дефицита")
                 cause = "stockout"
             elif s["impressions1"]==s["impressions0"] and s["units1"]<s["units0"]:
+                if inv[1]["zero_stock_days"] or not (funnel[1]["sales_per_impression_pct"] <
+                                                     funnel[0]["sales_per_impression_pct"]):
+                    raise ValueError("Не подтверждено снижение продаж на показ при наличии")
                 cause = "conversion"
             else:
                 cause = "unknown"

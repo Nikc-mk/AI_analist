@@ -34,16 +34,56 @@ def scan() -> list[dict]:
     """)
 
 
-View = Literal["summary","sku","cab","brand","manager","warehouse","daily","year"]
+View = Literal["summary","sku","cab","brand","manager","warehouse","daily","year","inventory","funnel"]
+
+
+def diagnostics(g, sku, view):
+    # Separate pools in the simulator. Check every offer before combining snapshots.
+    days = rows("""
+        WITH offers AS (
+          SELECT *, count(*) OVER (PARTITION BY sku,cab,warehouse) n,
+                    count(DISTINCT d) OVER (PARTITION BY sku,cab,warehouse) nd
+          FROM facts WHERE g=? AND sku=? AND age BETWEEN 0 AND 13
+        )
+        SELECT d, min(n) n_min,max(n) n_max,min(nd) dates,
+               sum(stock) stock, sum(impressions) impressions, sum(units) units,
+               sum(refunds) refunds, sum(qty) qty, sum(gp) gp
+        FROM offers GROUP BY d ORDER BY d
+    """,[g,sku])
+    if len(days)!=14 or any(d["n_min"]!=14 or d["n_max"]!=14 or d["dates"]!=14 for d in days):
+        raise ValueError("Нужны один SKU и 14 дней по каждому предложению")
+    result = []
+    for week in (0,1):
+        part = days[week*7:week*7+7]
+        totals = {k:sum(d[k] for d in part) for k in ("impressions","units","refunds","qty","gp")}
+        zero = [str(d["d"]) for d in part if d["stock"]==0]
+        item = dict(week=week,zero_stock_days=len(zero),units=totals["units"])
+        if view=="inventory":
+            item.update(closing_stock=part[-1]["stock"],zero_dates=zero)
+            if week and not result[0]["zero_stock_days"] and base_qty>0 and base_gp>0:
+                # Matched weekdays; scenario only, not a measured loss.
+                unmet = sum(max(0,days[i]["qty"]-d["qty"]) for i,d in enumerate(part)
+                            if d["stock"]==0 and d["units"]==0)
+                item["potential_gp_rub"] = round(unmet*base_gp/base_qty,2)
+            base_qty,base_gp = totals["qty"],totals["gp"]
+        else:
+            imp = totals["impressions"]
+            item.update(totals,sales_per_impression_pct=round(100*totals["units"]/imp,4) if imp else None)
+        result.append(item)
+    return result
 
 
 @mcp.tool()
 def detail(g: int, view: View = "summary", sku: int = 0) -> list[dict]:
     """Compare weeks (0=01–07, 1=08–14 June 2026). year: same weekdays 364 days earlier.
     daily: last 14 days. Other views: top 6 by absolute change, not total.
+    inventory and funnel require a single sku. inventory: zero days across pools, potential GP
+    scenario using prior weekdays. funnel: sales per impression, NOT order conversion.
     stock is closing balance. Optional sku=0 means all. summary includes category plans only without SKU filter."""
     if not 1 <= g <= 30 or not 0 <= sku <= 1000:
         raise ValueError("g=1..30, sku=0..1000")
+    if view in ("inventory","funnel"):
+        return diagnostics(g,sku,view)
     dims = {"summary":"", "year":"", "sku":"sku,", "cab":"cab,fulfillment,",
             "brand":"brand,", "manager":"manager,", "warehouse":"warehouse,fulfillment,"}
     offset = 364 if view=="year" else 0

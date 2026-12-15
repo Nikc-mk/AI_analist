@@ -12,10 +12,16 @@ from mcp.client.stdio import stdio_client
 
 ROOT = Path(__file__).resolve().parent
 PRIVATE = ROOT / "private"
+SKILLS = {
+    "manager": ["analytics-superpowers","financial-impact"],
+    "analyst": ["analytics-superpowers","root-cause-analysis","inventory-analysis","financial-impact"],
+    "critic": ["analytics-superpowers","data-validation","hypothesis-testing"],
+}
 CONTRACT = """
 Данные учебные. g — номер группы площадка × категория. 0 и 1 — недели 01–07 и 08–14 июня 2026.
 gp=ВП=оборот−себестоимость, руб.; delta=gp1−gp0 всей группы, не сумма убытка SKU.
 units — продажи до возвратов, qty после, impressions — показы. day_count — загруженные дни второй недели.
+Для одного sku из view=sku проверь view=inventory (дни без остатков) и view=funnel (продажи на показ).
 gap_mtd=план ВП минус факт за обе недели. worst_offer_gp и worst_offer_delta — минимумы по SKU × кабинет.
 Верни только JSON-массив, по одной строке на каждый входной g:
 [{"g":число,"cause":"код","problem":true,"delta":целое_число_или_null,"evidence":"факты","action":"действие"}]
@@ -48,11 +54,18 @@ async def scout(offline=False):
         return groups
 
 
-def ask(role, prompt, model, log):
+def ask(role, prompt, model, log, enhanced):
+    skills = SKILLS[role] if enhanced else []
+    if skills:
+        folder = ROOT.parent/".opencode/skills"
+        methods = "\n".join((folder/name/"SKILL.md").read_text().split("---",2)[-1] for name in skills)
+        prompt = (methods + "\nАдаптация для слепого теста: только синтетика. Используй методики выше, "
+                  "не вызывай другие скиллы. Вместо analytics_demo разрешён только lab_detail для "
+                  "аналитика и критика. Менеджер работает без инструментов. Приоритет у задания ниже.\n"+prompt)
     start = time.monotonic()
     cmd = ["opencode","run","--format","json","--agent","lab-"+role,"-m",model,prompt]
     out = subprocess.run(cmd,cwd=ROOT,capture_output=True,text=True,timeout=420)
-    stats = dict(role=role,seconds=round(time.monotonic()-start,1),calls=0,tokens=0,errors=0)
+    stats = dict(role=role,skills=skills,seconds=round(time.monotonic()-start,1),calls=0,tokens=0,errors=0)
     texts = []
     for line in out.stdout.splitlines():
         if not line.startswith("{"):
@@ -134,12 +147,12 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model",default="opencode/deepseek-v4.1-flash-free")
     p.add_argument("--quick",action="store_true",help="Три группы вместо полного набора")
+    p.add_argument("--compare",action="store_true",help="Парный тест без скиллов и с методиками проекта")
     p.add_argument("--offline",action="store_true",help="Проверка всех 30 групп по правилам без LLM")
     args = p.parse_args()
     if args.offline:
         asyncio.run(scout(True))
         return
-    start = time.monotonic()
     groups = asyncio.run(scout())
     signals = [v for v in groups if v["day_count"]<7 or v["gap_mtd"]>0
                or v["worst_offer_delta"]<0 or v["worst_offer_gp"]<0 or v["gp1"]<v["gp0"]]
@@ -148,26 +161,38 @@ def main():
     if args.quick:
         signals = [next(v for v in signals if v["worst_offer_gp"]<0),
                    next(v for v in signals if v["day_count"]<7),signals[-1]]
+    base = evaluate(args,signals,False)
+    if args.compare:
+        enhanced = evaluate(args,signals,True)
+        if base["seed"]!=enhanced["seed"]:
+            raise ValueError("Разные seed: сравнение некорректно")
+        for result in (base,enhanced):
+            print(result["variant"],result["after"],result["tokens"],"токенов",result["seconds"],"с")
+
+
+def evaluate(args,signals,enhanced):
+    start = time.monotonic()
     by_id = {v["g"]:v for v in signals}
     log,raw,final = [],[],[]
     path = PRIVATE / f"report-{time.time_ns()}.json"
-    report = dict(model=args.model,signals=signals,metrics=log,analyst=raw,critic=final)
+    report = dict(model=args.model,variant="skills" if enhanced else "baseline",
+                  signals=signals,metrics=log,analyst=raw,critic=final)
     try:
         queue = ask("manager","Расставь ВСЕ группы по приоритету, начиная с убытков. "
                     "Верни только массив целых номеров g без пропусков и повторов. "
                     "gap_mtd — отставание от плана, day_count<7 — неполная загрузка.\n"
-                    +json.dumps(signals,ensure_ascii=False),args.model,log)
+                    +json.dumps(signals,ensure_ascii=False),args.model,log,enhanced)
         if sorted(queue)!=sorted(by_id):
             raise ValueError("Неполная очередь менеджера: "+str(queue))
         for i in range(0,len(queue),3):
             ids = queue[i:i+3]
             task = CONTRACT+"\nГруппы: "+json.dumps([by_id[g] for g in ids],ensure_ascii=False)
-            analysis = ask("analyst",task,args.model,log)
+            analysis = ask("analyst",task,args.model,log,enhanced)
             validate(analysis,ids)
             raw.extend(analysis)
             if any(by_id[g]["day_count"]==7 for g in ids) and log[-1]["calls"]<=log[-1]["errors"]:
                 raise RuntimeError("Аналитик не получил детализацию MCP")
-            reviewed = ask("critic",task+"\nАналитик: "+json.dumps(analysis,ensure_ascii=False),args.model,log)
+            reviewed = ask("critic",task+"\nАналитик: "+json.dumps(analysis,ensure_ascii=False),args.model,log,enhanced)
             validate(reviewed,ids)
             final.extend(reviewed)
         # Only the evaluator reads the key, after all model calls.
@@ -188,6 +213,7 @@ def main():
                       tokens=sum(s["tokens"] for s in log))
         path.write_text(json.dumps(report,indent=2,ensure_ascii=False))
         print(path)
+    return report
 
 
 if __name__=="__main__":
