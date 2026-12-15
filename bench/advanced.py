@@ -93,7 +93,8 @@ def detail(rows,g,view,sku):
         sql = f"""SELECT d,sku,market,scheme,units,refunds,original_sale,stock,rating,
                          clicks,orders,gp {where} ORDER BY d,sku,market,scheme"""
     elif view=="summary":
-        sql = f"""SELECT week_id,sku,market,scheme,sum(units) units,sum(refunds) refunds,
+        sql = f"""SELECT week_id,sku,market,scheme,count(distinct d) days_loaded,
+            sum(units) units,sum(refunds) refunds,
             max(d-original_sale) lag_days,avg(price) price,avg(unit_cost) unit_cost,
             sum(revenue) revenue,sum(cogs) cogs,sum(gp) gp,sum(ad_spend) ads,
             sum(gp-ad_spend) gp_less_ads,last(stock ORDER BY d) closing_stock,

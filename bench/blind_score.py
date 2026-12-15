@@ -34,19 +34,51 @@ def cite(record,key):
     return cells
 
 
+def resolve(key,pairs):
+    """Only allow exact keys, verified pair annotations and simple observed ratios."""
+    if not isinstance(key,str):
+        return None
+    name,sep,annotation = key.partition("=")
+    name = name.strip()
+    if name not in pairs and name.count("/")==1:
+        num,den = (part.strip() for part in name.split("/"))
+        if num in pairs and den in pairs and num!=den:
+            values = list(zip(pairs[num],pairs[den]))
+            if all(type(a) in (int,float) and type(b) in (int,float) and b for a,b in values):
+                name = num+"/"+den
+                pairs[name] = [a/b for a,b in values]
+    if name not in pairs:
+        return None
+    if sep:
+        try:
+            given = json.loads(annotation)
+        except ValueError:
+            return None
+        if (given!=pairs[name] or any(isinstance(a,bool)!=isinstance(b,bool)
+                                      for a,b in zip(given,pairs[name]))):
+            return None
+    return name
+
+
+def provenance(record,name):
+    return [cell for key in name.split("/") for cell in cite(record,key)]
+
+
 def check(record,answer):
     pairs = packet(record)["pairs"]
     basis = answer.get("basis")
+    if isinstance(basis,list):
+        basis = [resolve(k,pairs) for k in basis]
     valid = (isinstance(basis,list) and 1<=len(basis)<=2
              and all(isinstance(k,str) and k in pairs for k in basis)
              and len(set(basis))==len(basis))
-    sources = {k:cite(record,k) for k in basis} if valid else {}
-    metric = answer.get("metric")
+    sources = {k:provenance(record,k) for k in basis} if valid else {}
+    metric = resolve(answer.get("metric"),pairs)
     expected,observed = answer.get("expected"),answer.get("observed")
     hypothesis = answer.get("alternative")
     if not isinstance(hypothesis,str) or not hypothesis.strip() or hypothesis==answer.get("diagnosis"):
         verdict = "no_hypothesis"
-    elif metric is None and expected is None and observed is None:
+    elif answer.get("metric") is None and expected is None and observed is None:
         verdict = "unverified"
     elif not isinstance(metric,str) or metric not in pairs:
         verdict = "unknown_metric"
@@ -54,7 +86,7 @@ def check(record,answer):
         verdict = "circular"
     else:
         actual = direction(pairs[metric])
-        sources[metric] = cite(record,metric)
+        sources[metric] = provenance(record,metric)
         if actual is None:
             verdict = "missing_data"
         elif observed!=actual:
@@ -122,7 +154,8 @@ def render(report,result):
                 for cell in cells:
                     args = json.dumps(cell["args"],ensure_ascii=False,separators=(",",":"))
                     links.append(f"`{cell['tool']}{args}[{cell['row']}].{cell['column']}` = {cell['value']}")
-                lines.append(f"- {name}: "+" → ".join(links))
+                lines.append(f"- {name}: "+" → ".join(links[:2])+
+                             (" / "+" → ".join(links[2:]) if len(links)>2 else ""))
     return "\n\n".join(lines)
 
 

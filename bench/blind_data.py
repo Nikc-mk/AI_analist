@@ -59,10 +59,13 @@ async def collect(call,g,scan):
         return data
     summary = await get("summary")
     if g>30:
+        if len(summary)!=4 or any(row["days_loaded"]!=7 for row in summary):
+            raise ValueError(f"Неполная история предложений: {g}")
+        f.add("all","summary",0,1,{"days":"days_loaded"})
         for i in (0,2):
             r = summary[i]
             name = f"{r['market']}_{r['scheme']}_{r['sku']}"
-            fields = "units price unit_cost refunds lag_days gp ads closing_stock capital empty_days promo rating_end shows clicks orders"
+            fields = "units price unit_cost refunds lag_days gp ads closing_stock capital empty_days promo rating_start rating_end shows clicks orders"
             f.add(name,"summary",i,i+1,{k:k for k in fields.split()})
         return f
     basic = "units refunds revenue cogs stock impressions days"
@@ -133,7 +136,7 @@ async def prepare(seed):
         factor = rng.randint(6,12)
         values = Facts()
         values.raw,values.refs = src["raw"],src["refs"]
-        rows = [{},{}]
+        rows = [{"days":days} for days in values.export()["all.days"]]
         scope = next(k.split(".")[0] for k in values.refs if k.startswith(("sku","WB_")) and "_cab" not in k)
         for key,pair in values.export().items():
             prefix,field = key.split(".")

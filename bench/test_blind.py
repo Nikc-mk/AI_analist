@@ -58,6 +58,17 @@ class BlindChecks(unittest.TestCase):
         self.answer.update(delta=None)
         self.assertTrue(check(self.record,self.answer)["delta_match"])
 
+    def test_strict_annotation_and_ratio(self):
+        self.answer.update(basis=["all.units=[1,0]"],metric="all.units/all.shows",observed="down")
+        result = check(self.record,self.answer)
+        self.assertTrue(result["basis_resolved"])
+        self.assertEqual(len(result["sources"]["all.units/all.shows"]),4)
+        self.assertEqual(result["alternative_result"],"consistent")
+        self.answer.update(basis=["all.units=[1,1]"],metric="all.shows/all.units")
+        result = check(self.record,self.answer)
+        self.assertFalse(result["basis_resolved"])
+        self.assertFalse(result["numeric_test_valid"])
+
     def test_resume_only_missing_critic(self):
         with tempfile.TemporaryDirectory() as tmp, patch("run.PRIVATE",Path(tmp)),patch("run.ask") as ask:
             path = Path(tmp)/"blind-check.json"
