@@ -19,6 +19,7 @@ async def dataset(seed,events):
         root = Path(directory)
         keys,scales = blind_data.build(root,seed)
         params = StdioServerParameters(command=sys.executable,args=[str(root/"server.py")])
+        failure = None
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
             await client.initialize()
             async def call(tool,**args):
@@ -28,7 +29,13 @@ async def dataset(seed,events):
                 data = result.structuredContent["result"]
                 events.append(dict(tool=tool,args=args,rows=data))
                 return data
-            yield call,keys,scales
+            # Keep validation errors out of the nested MCP task groups' ExceptionGroups.
+            try:
+                yield call,keys,scales
+            except (ValueError,RuntimeError) as error:
+                failure = error
+        if failure is not None:
+            raise failure
 
 
 def bridge(cohorts):
@@ -60,6 +67,9 @@ async def initial(call,r,events):
         s = summary[0]
         days = [s["days0"],s["days1"]]
         actual = [s["revenue"+k]-s["cogs"+k] for k in "01"]
+        # Both full weeks together cover 1–14 June, the entire MTD window.
+        if days==[7,7] and s["plan_gp_mtd"]-sum(gp)!=r["gap_mtd"]:
+            raise ValueError("Разрыв плана ВП не совпадает с итогом с начала месяца")
         cohorts = await call("detail",g=g,view="drivers") if days==[7,7] else []
         if days==[7,7]:
             refs.append(len(events)-1)
@@ -181,7 +191,7 @@ async def replay(case,events):
     fetched = []
     async def lookup(tool,**args):
         saved = case["slices"].get(args["view"])
-        if not saved or not 0<=saved["event"]<len(events):
+        if not saved or type(saved["event"]) is not int or not 0<=saved["event"]<len(events):
             raise ValueError("Срез не найден")
         event = events[saved["event"]]
         if event!={"tool":tool,"args":args,"rows":saved["rows"]}:

@@ -15,7 +15,7 @@
 |---|---|
 | Добавить синтетическую ситуацию | [generate.py](bench/generate.py) — базовые данные, [advanced.py](bench/advanced.py) — парные предложения, [blind_data.py](bench/blind_data.py) — сокращённые выгрузки. Эталон рассчитывать независимо от ответа агента |
 | Добавить меру или срез | [cube.sql](bench/cube.sql) → [measures.py](bench/measures.py) → [bim_names.py](bench/bim_names.py) → [server.py](bench/server.py). Проверить [check_cube.py](bench/check_cube.py) и [контракт MCP](bench/test_bim_names.py) |
-| Изменить гибридный цикл | [hybrid_data.py](bench/hybrid_data.py): `scout`, `calculate`, `dispatch`, `replay`. [hybrid.py](bench/hybrid.py): `plan_slices`, `investigate`, `validate`, `screening`, `letter`, `audit` |
+| Изменить гибридный цикл | [hybrid_data.py](bench/hybrid_data.py): `scout`, `calculate`, `dispatch`, `replay`. [hybrid.py](bench/hybrid.py): `run_stage`, `investigate`, `validate`, `screening`, `manager_card`, `letter`, `audit` |
 | Изменить экзамен | [exam.py](bench/exam.py) и [rubric.py](bench/rubric.py) — классификация; [blind.py](bench/blind.py) и [blind_score.py](bench/blind_score.py) — свободные ответы; [run.py](bench/run.py) — вызов модели и метрики |
 | Изменить работу агентов | [Рабочие профили](.opencode/agents/), [проектные методики](.opencode/skills/) и [лабораторные профили](bench/.opencode/agents/) имеют разное назначение. Изменение `manager.md` не меняет инструкции `lab-blind` |
 | Изменить Analytics MCP | [analytics/server.py](analytics/server.py) — демо, шаблоны DAX, проверка агрегатов и статистика; [configure.py](analytics/configure.py) — локальная регистрация; [linux.sh](install/linux.sh) — установка |

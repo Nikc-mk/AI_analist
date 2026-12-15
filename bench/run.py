@@ -83,6 +83,10 @@ async def scout(offline=False,complex_cases=False):
         return groups
 
 
+class InvalidResponse(RuntimeError):
+    """The provider completed the call, but the model did not return a JSON array."""
+
+
 def ask(role, prompt, model, log, enhanced):
     skills = SKILLS[role] if enhanced else []
     if skills:
@@ -129,7 +133,7 @@ def ask(role, prompt, model, log, enhanced):
             raise ValueError()
         return data
     except ValueError:
-        raise RuntimeError("Нарушен контракт JSON: "+text[:350]) from None
+        raise InvalidResponse("Нарушен контракт JSON: "+text[:350]) from None
 
 
 def score(pred, keys):
