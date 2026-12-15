@@ -122,6 +122,16 @@ async def prepare(seed):
                         raise ValueError("Невязка контрольного итога")
                     records.append(dict(cause=gold["cause"],delta=delta,problem=gold["problem"],
                                         raw=f.raw,refs=f.refs))
+    append_controls(records,rng)
+    rng.shuffle(records)
+    if len(records)!=25:
+        raise ValueError("Ожидалось 25 ситуаций")
+    for i,r in enumerate(records):
+        r["id"] = f"C{i+1:02}"
+    return records
+
+
+def append_controls(records,rng):
     # Matched information-loss controls: same underlying ledger, masked observations.
     # Obscure identities and change magnitudes so complete cases cannot be used as keys.
     missing = {
@@ -151,9 +161,3 @@ async def prepare(seed):
         visible.add("all","extract",0,1,{k:k for k in rows[0]})
         records.append(dict(cause=label,delta=rows[1]["gp"]-rows[0]["gp"],problem=True,
                             raw=visible.raw,refs=visible.refs))
-    rng.shuffle(records)
-    if len(records)!=25:
-        raise ValueError("Ожидалось 25 ситуаций")
-    for i,r in enumerate(records):
-        r["id"] = f"C{i+1:02}"
-    return records

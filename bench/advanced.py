@@ -87,7 +87,20 @@ def scan(rows):
         FROM experiment_days JOIN signals USING(g) GROUP BY g ORDER BY g""")
 
 
+OFFER_FIELDS = {
+    "offers":"gp units price unit_cost promo",
+    "inventory":"closing_stock empty_days capital units",
+    "funnel":"shows clicks orders units",
+    "ads":"ads gp gp_less_ads",
+    "returns":"refunds lag_days units",
+    "rating":"rating_start rating_end clicks orders",
+}
+
+
 def detail(rows,g,view,sku):
+    if view in OFFER_FIELDS:
+        fields = ("week_id sku market scheme "+OFFER_FIELDS[view]).split()
+        return [{k:r[k] for k in fields} for r in detail(rows,g,"summary",sku)]
     where = "FROM experiment_days WHERE g=? AND (?=0 OR sku=?)"
     if view=="daily":
         sql = f"""SELECT d,sku,market,scheme,units,refunds,original_sale,stock,rating,
@@ -103,7 +116,7 @@ def detail(rows,g,view,sku):
             sum(shows) shows,sum(clicks) clicks,sum(carts) carts,sum(orders) orders
             {where} GROUP BY ALL ORDER BY sku,market,scheme,week_id"""
     else:
-        raise ValueError("Группы 31–40: только summary и daily")
+        raise ValueError("Недоступный срез портфеля")
     return rows(sql,[g,sku,sku])
 
 

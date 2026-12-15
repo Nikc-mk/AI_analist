@@ -43,7 +43,7 @@ def scan(complex_cases:bool=False) -> list[dict]:
 
 
 View = Literal["summary","sku","cab","brand","manager","warehouse","daily","year","inventory","funnel",
-               "finance","traffic","ads","balance","drivers","terms"]
+               "finance","traffic","ads","balance","drivers","terms","offers","returns","rating"]
 
 
 def diagnostics(g, sku, view):
@@ -93,7 +93,8 @@ def diagnostics(g, sku, view):
 
 @mcp.tool()
 def detail(g: int, view: View = "summary", sku: int = 0, cab: int = 0, brand: int = 0) -> list[dict]:
-    """Compare weeks (0=01–07, 1=08–14 June 2026). Groups 31..40: summary or daily only.
+    """Compare weeks (0=01–07, 1=08–14 June 2026). Groups 31..40: summary, daily,
+    offers, inventory, funnel, ads, returns or rating.
     Groups 1..30: year: same weekdays 364 days earlier. drivers: cohorts of changed offers
     grouped by prior gross margin/unit, price and cost change; only complete weeks.
     daily: last 14 days. Other views: top 6 by absolute change, not total.
