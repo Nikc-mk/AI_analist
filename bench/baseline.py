@@ -27,6 +27,11 @@ async def check(groups,call,private):
         if r["day_count"]<7:
             cause,delta = "incomplete",None
         elif r["worst_offer_gp"]<0:
+            for k,week in enumerate(await detail("finance")):
+                if week["Прибыль валовая факт API, руб"]!=r["gp"+str(k)]:
+                    raise ValueError("Не совпадает ВП в слое BIM")
+                if week["Прибыль валовая план, руб"] is None:
+                    raise ValueError("Нет плана группы")
             cause = "negative"
         elif s["refunds1"]>s["refunds0"]:
             cause = "returns"
@@ -49,6 +54,17 @@ async def check(groups,call,private):
             days = await detail("daily",top["sku"])
             inv = await detail("inventory",top["sku"])
             funnel = await detail("funnel",top["sku"])
+            traffic = await detail("traffic",top["sku"])
+            ads = await detail("ads",top["sku"])
+            balance = await detail("balance",top["sku"])
+            finance = await detail("finance",top["sku"])
+            for k,t in enumerate(traffic):
+                if finance[k]["Прибыль валовая план, руб"] is not None:
+                    raise ValueError("Размножен план на уровне товара")
+                if (balance[k]["ТМЗ свободный на конец периода, шт"]!=inv[k]["closing_stock"]
+                    or t["Воронка CTR, %"]!=funnel[k]["carts"]/funnel[k]["impressions"]
+                    or ads[k]["CTR по РК, %"]!=ads[k]["Клики по РК"]/ads[k]["Показы по РК"]):
+                    raise ValueError("Расхождение снимка или CTR")
             if inv[1]["closing_stock"]!=days[-1]["stock"] or funnel[1]["gp"]!=top["gp1"]:
                 raise ValueError("Расхождение с детализацией SKU")
             if len(days)==14 and all(d["stock"]==0 for d in days[-7:]):
@@ -56,6 +72,12 @@ async def check(groups,call,private):
                     raise ValueError("Не совпала контрольная оценка дефицита")
                 cause = "stockout"
             elif s["impressions1"]==s["impressions0"] and s["units1"]<s["units0"]:
+                stages = set()
+                for row in await detail("sku"):
+                    a,b = await detail("funnel",row["sku"])
+                    stages.add(next((key for key in ("clicks","carts","orders") if b[key]<a[key]),None))
+                if stages!={"clicks","carts","orders"}:
+                    raise ValueError("Не выявлены все три этапа снижения конверсии")
                 if inv[1]["zero_stock_days"] or not (funnel[1]["sales_per_impression_pct"] <
                                                      funnel[0]["sales_per_impression_pct"]):
                     raise ValueError("Не подтверждено снижение продаж на показ при наличии")

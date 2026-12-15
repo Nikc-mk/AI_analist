@@ -59,6 +59,13 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["rows"],84)
                     self.assertIn("signals",result)
                     self.assertNotIn("raw",result)
+                    for view in ("finance","traffic","ads","balance","funnel","inventory"):
+                        response = await client.call_tool("demo",{"group":g,"view":view,"sku":(g-1)*100+1})
+                        self.assertFalse(response.isError,response.content)
+                        rows = (response.structuredContent or json.loads(response.content[0].text))["result"]
+                        self.assertEqual(len(rows),2)
+                        if view=="finance":
+                            self.assertIsNone(rows[1]["Прибыль валовая план, руб"])
                     return
             self.fail("Не удалось получить контрольный результат")
 

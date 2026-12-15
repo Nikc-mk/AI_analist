@@ -2,6 +2,7 @@
 from datetime import date, timedelta
 import json
 import math
+import sys
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
@@ -12,6 +13,8 @@ from mcp.client.stdio import stdio_client
 from mcp.server.fastmcp import FastMCP
 
 HERE = Path(__file__).resolve().parent
+if __name__=="__main__":
+    sys.path.insert(0,str(HERE.parent))
 mcp = FastMCP("analytics", log_level="WARNING")
 FIELDS = {"rev":"Оборот факт API, руб", "cost":"Себестоимость факт API, руб",
           "gp":"Прибыль валовая факт API, руб", "qty":"Оборот факт API, шт"}
@@ -149,11 +152,21 @@ def report(data,start,end,plan,stats):
 
 
 @mcp.tool()
-def demo(group:int, stats:bool=True) -> dict:
-    """Synthetic DuckDB group 1..30. Compare weeks ending 14 June 2026. Never uses SSAS."""
+def demo(group:int, stats:bool=True,
+         view:Literal["trend","sku","cab","warehouse","daily","year","finance","traffic","ads","balance","inventory","funnel"]="trend",
+         sku:int=0,cab:int=0,brand:int=0) -> dict:
+    """Synthetic DuckDB only. trend: 84 days for group; sku: top changes; inventory/funnel: one sku.
+    finance/traffic/ads/balance: weekly BIM measures, fractions; optional sku/cab/brand filters.
+    Week 0: 1–7 June 2026, 1: 8–14 June 2026. year: 364 days earlier."""
     import duckdb
     if not 1<=group<=30:
         raise ValueError("group=1..30")
+    if view!="trend":
+        from bench.server import detail
+        return {"source":"DEMO","group":group,"view":view,"sku":sku,"cab":cab,"brand":brand,
+                "result":detail(group,view,sku,cab,brand)}
+    if sku or cab or brand:
+        raise ValueError("trend доступен только на уровне группы")
     end = date(2026,6,14)
     start = end-timedelta(days=83)
     with duckdb.connect(str(HERE.parent/"bench/private/shop.duckdb"),read_only=True) as db:

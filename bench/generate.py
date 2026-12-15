@@ -71,7 +71,7 @@ def build(seed):
           FROM grid
         )
         SELECT d,g,sku,cab,IF(cab%2=0,'FBS','FBO') fulfillment,
-          (cab*10+sku%3)::INT warehouse,units,refunds,
+          (cab*10+sku%3)::INT warehouse,units,refunds,price,unit_cost,
           ((units-refunds)*price)::INT revenue, ((units-refunds)*unit_cost)::INT cogs,
           IF(cur AND g={oos} AND pos=1,0,base*10)::INT stock,
           IF(g={conv} OR (cur AND g={oos}),base*20,units*20)::INT AS impressions
@@ -88,6 +88,7 @@ def build(seed):
           SELECT s.*,brand,manager, revenue-cogs gp,units-refunds qty,
                  (DATE '2026-06-14'-d) age FROM sales s JOIN catalog USING(sku);
         """)
+        c.execute((ROOT/"cube.sql").read_text(encoding="utf-8"))
         # Gold uses independent analytic expectations, not the MCP aggregation queries.
         answers = {}
         for cause, g in targets.items():
