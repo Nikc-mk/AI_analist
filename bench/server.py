@@ -43,7 +43,7 @@ def scan(complex_cases:bool=False) -> list[dict]:
 
 
 View = Literal["summary","sku","cab","brand","manager","warehouse","daily","year","inventory","funnel",
-               "finance","traffic","ads","balance","drivers"]
+               "finance","traffic","ads","balance","drivers","terms"]
 
 
 def diagnostics(g, sku, view):
@@ -112,6 +112,15 @@ def detail(g: int, view: View = "summary", sku: int = 0, cab: int = 0, brand: in
         return weekly(rows,g,sku,view,cab,brand)
     if cab or brand:
         raise ValueError("cab и brand только для finance, traffic, ads, balance")
+    if view=="terms":
+        if not sku:
+            raise ValueError("Укажи sku")
+        # End-week terms for the most adversely affected offer; no averaging between cabinets.
+        return rows("""WITH chosen AS (
+            SELECT cab,sum(if(age<7,gp,-gp)) dg FROM facts
+            WHERE g=? AND sku=? AND age<14 GROUP BY cab ORDER BY dg,cab LIMIT 1)
+            SELECT age,sku,cab,price,unit_cost FROM facts JOIN chosen USING(cab)
+            WHERE g=? AND sku=? AND age IN (0,7) ORDER BY age DESC""",[g,sku,g,sku])
     if view=="drivers":
         return rows("""WITH offers AS (
             SELECT sku,cab,sum(units) FILTER(age>=7) q0,sum(units) FILTER(age<7) q1,
