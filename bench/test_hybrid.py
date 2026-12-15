@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from hybrid import ask, letter, validate
+from hybrid import ask, letter, plan_slices, screening, validate
 from hybrid_data import calculate, dispatch, replay
 
 
@@ -61,6 +61,26 @@ class HybridTests(unittest.IsolatedAsyncioTestCase):
             result = ask(report,"request","",["H01","H02"])
         self.assertEqual(report["metrics"][0]["invalid_ids"],["H01","H01"])
         self.assertEqual(result["H02"]["id"],"H02")
+
+    def test_retry_only_invalid_request(self):
+        batch = [dict(id=i,choices=choices,label=i,finance={},hints={})
+                 for i,choices in (("H01",["year"]),("H02",[]))]
+        replies = [{"H01":{"views":["offers"]},"H02":{"views":[]}},{"H01":{"views":["year"]}}]
+        with patch("hybrid.ask",side_effect=replies) as ask_mock:
+            plan_slices({"metrics":[{}]},batch)
+        self.assertEqual(ask_mock.call_args.args[-1],["H01"])
+        self.assertEqual(batch[0]["request"]["views"],["year"])
+
+    def test_comparable_year(self):
+        case = self.case|dict(year_check=0,g=7)
+        row = dict(days0=7,days1=7,gp0=160,delta=-60)
+        events = [dict(tool="detail",args=dict(g=7,view="year"),rows=[row])]
+        self.assertTrue(screening(case,events))
+        row["days1"] = 5
+        self.assertIsNone(screening(case,events))
+        events[0]["args"]["g"] = 8
+        with self.assertRaises(ValueError):
+            screening(case,events)
 
 
 if __name__=="__main__":

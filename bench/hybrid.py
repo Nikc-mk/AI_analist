@@ -78,8 +78,27 @@ def validate(case,answer):
 
 def eligible(case):
     a = case["critic"]
-    return (not validate(case,a) and a["problem"] and a["status"]!="block"
+    return (not case.get("hold") and not validate(case,a) and a["problem"] and a["status"]!="block"
             and case["finance"]["delta"] is not None)
+
+
+def screening(c,events):
+    f,h = c["finance"],c["hints"]
+    if "закупоч" in c["critic"]["finding"].lower():
+        return "Себестоимость не подтверждает закупочную цену"
+    if f["delta"]==0 and h.get("worst_offer_delta",0)<0 and not any(f["factors"].values()):
+        if (h.get("gap_mtd",0)<=0 and h.get("worst_offer_gp",0)>=0 and not h.get("revenue_change")
+                and h.get("capital0")==h.get("capital1") and h.get("ads0")==h.get("ads1")):
+            return "Встречные изменения без чистой потери: проверить отдельно"
+    if "year_check" in c:
+        e = events[c["year_check"]]
+        if e["tool"]!="detail" or e["args"]!={"g":c["g"],"view":"year"}:
+            raise ValueError("Неверный источник годового сравнения")
+        y, = e["rows"]
+        if y["days0"]==y["days1"]==7 and y["gp0"]>0 and f["gp"][0]>0 and y["delta"]<0:
+            if abs(y["delta"]/y["gp0"]-f["delta"]/f["gp"][0])<=0.01:
+                return "Падение повторяет прошлый год с точностью до одного процентного пункта"
+    return None
 
 
 def money(amount):
@@ -139,6 +158,8 @@ async def audit(report):
         raise ValueError("Повтор идентификатора")
     for c in cases:
         await replay(c,events)
+        if "hold" in c and c["hold"]!=screening(c,events):
+            raise ValueError("Изменено решение предварительной проверки")
         if "critic" in c and c["evidence"]!=c["refs"]+[v["event"] for v in c["slices"].values()]:
             raise ValueError("Изменены ссылки на доказательства")
         for role in ("analyst","critic"):
@@ -163,6 +184,10 @@ def review(report):
         state = "в письме" if c["id"] in selected else "кандидат" if eligible(c) else "исключён"
         lines += [f"## {c['id']} · {c['label']} · {value} · {state}",
                   "Запрос: "+str(c["request"].get("question",""))]
+        if c.get("hold"):
+            lines.append("Отложено: "+c["hold"])
+        if "year_check" in c:
+            lines.append(f"Контроль прошлого года: `events[{c['year_check']}]`")
         for role,title in (("analyst","Аналитик"),("critic","Критик")):
             answer = c[role]
             lines += [f"**{title}** ({answer['status']}, проблема: {answer['problem']}). {answer['finding']}",
@@ -185,6 +210,29 @@ def publish_local(path,report):
     path.with_suffix(".review.md").write_text(details,encoding="utf-8")
 
 
+def plan_slices(report,batch):
+    pending = [c for c in batch if "slices" not in c]
+    for attempt in range(3):
+        if not pending:
+            return
+        prompt = (CONTEXT+PLAN+"\nДля каждого id строго используй только его собственный choices. "
+                  "Не переноси срезы между портфелями.\n"+compact([public(c) for c in pending]))
+        plans = ask(report,"request",prompt,[c["id"] for c in pending])
+        failed = []
+        for c in pending:
+            plan = plans[c["id"]]
+            views = plan.get("views")
+            if (isinstance(views,list) and len(views)<=3 and bool(views)==bool(c["choices"])
+                    and all(v in c["choices"] for v in views)):
+                c["request"] = plan
+            else:
+                report["metrics"][-1].setdefault("invalid_views",[]).append(plan)
+                failed.append(c)
+        pending = failed
+    if pending:
+        raise ValueError("Не удалось выбрать разрешённые срезы")
+
+
 async def investigate(report,path,call):
     events = report["events"]
     cases = report["cases"]
@@ -194,10 +242,8 @@ async def investigate(report,path,call):
         overview = [public(c) for c in batch]
         if all("critic" in c for c in batch):
             continue
-        plans = ({c["id"]:c["request"] for c in batch} if all("request" in c for c in batch)
-                 else await asyncio.to_thread(ask,report,"request",CONTEXT+PLAN+compact(overview),ids))
+        await asyncio.to_thread(plan_slices,report,batch)
         for c,card in zip(batch,overview):
-            c["request"] = plans[c["id"]]
             if "slices" not in c:
                 c["slices"] = await dispatch(call,events,c,c["request"]["views"])
             card["slices"] = {name:data["rows"] for name,data in c["slices"].items()}
@@ -220,10 +266,32 @@ async def investigate(report,path,call):
                     c["evidence"] = c["refs"]+[v["event"] for v in c["slices"].values()]
             save(path,report)
             prompt += "\nОтветы аналитика: "+compact(list(answers.values()))
+    for c in cases:
+        f = c["finance"]
+        if "year" in c["choices"] and f["delta"]<0 and f["factors"]["volume"]<0:
+            if "year" in c["slices"]:
+                c["year_check"] = c["slices"]["year"]["event"]
+            elif "year_check" not in c:
+                await call("detail",g=c["g"],view="year")
+                c["year_check"] = len(events)-1
+        c["hold"] = screening(c,events)
     candidates = [dict(id=c["id"],label=c["label"],delta=c["finance"]["delta"],
                        conclusion=c["critic"]) for c in cases if eligible(c)]
     await audit(report)
-    report["selection"] = ask(report,"manager",MANAGE+compact(candidates)) if candidates else []
+    report["selection"] = []
+    if candidates:
+        prompt = MANAGE+compact(candidates)
+        for attempt in range(3):
+            selection = ask(report,"manager",prompt)
+            try:
+                letter(cases,selection)
+            except (ValueError,KeyError,TypeError) as error:
+                if attempt==2:
+                    raise
+                prompt += "\nИсправь ошибку: "+str(error)
+            else:
+                report["selection"] = selection
+                break
 
 
 def evaluate(cases,keys,scales):
@@ -249,18 +317,24 @@ async def execute(args):
     run.PRIVATE.mkdir(exist_ok=True)
     path = run.PRIVATE/f"hybrid-{args.seed}-{time.time_ns()}.json"
     report = dict(seed=args.seed,model=args.model,metrics=[],events=[],complete=False,offline=args.offline)
-    if args.resume:
-        path = args.resume.resolve()
+    if args.resume or args.reselect:
+        destination = path
+        path = (args.resume or args.reselect).resolve()
         if path.parent!=run.PRIVATE or not path.name.startswith("hybrid-"):
             raise ValueError("Нужен отчёт из bench/private")
         report = json.loads(path.read_text())
-        if report["complete"] or report["offline"] or args.offline or report["model"]!=args.model:
-            raise ValueError("Нужен незавершённый прогон той же модели")
+        if report["complete"]!=bool(args.reselect) or report["offline"] or args.offline or report["model"]!=args.model:
+            raise ValueError("Проверь статус прогона и модель")
+        if args.reselect:
+            await audit(report)
+            report.update(complete=False,parent=path.name,prior_sessions=len(report["metrics"]))
+            report.pop("selection")
+            path = destination
         args.seed = report["seed"]
     print(path,flush=True)
     try:
         async with dataset(args.seed,report["events"]) as (call,keys,scales):
-            if args.resume:
+            if args.resume or args.reselect:
                 cases = report["cases"]
                 for case in cases:
                     await replay(case,report["events"])
@@ -292,7 +366,9 @@ if __name__=="__main__":
     cli.add_argument("--seed",type=int,default=42)
     cli.add_argument("--model",default=run.DEFAULT_MODEL)
     cli.add_argument("--offline",action="store_true")
-    cli.add_argument("--resume",type=Path)
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--resume",type=Path)
+    mode.add_argument("--reselect",type=Path)
     cli.add_argument("--verify",type=Path,help="Повторно проверить сохранённые результаты без модели")
     cli.add_argument("--render",action="store_true",help="Пересобрать письмо и разбор после проверки")
     args = cli.parse_args()
