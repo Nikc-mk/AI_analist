@@ -74,13 +74,17 @@ def build(db, rng):
 
 
 def scan(rows):
-    return rows("""SELECT g,string_agg(distinct market,'+' ORDER BY market) market,
+    return rows("""WITH moves AS (
+        SELECT g,sku,market,scheme,sum(if(week_id=1,gp,-gp)) change_gp
+        FROM experiment_days GROUP BY ALL
+    ), signals AS (SELECT g,min(change_gp) worst_offer_delta FROM moves GROUP BY g)
+        SELECT g,min(worst_offer_delta) worst_offer_delta,string_agg(distinct market,'+' ORDER BY market) market,
         g category,count(distinct d) FILTER(week_id=1) day_count,
         sum(gp) FILTER(week_id=0) gp0,sum(gp) FILTER(week_id=1) gp1,
         sum(ad_spend) FILTER(week_id=0) ads0,sum(ad_spend) FILTER(week_id=1) ads1,
         sum(stock_value) FILTER(d='2026-06-07') capital0,
         sum(stock_value) FILTER(d='2026-06-14') capital1
-        FROM experiment_days GROUP BY g ORDER BY g""")
+        FROM experiment_days JOIN signals USING(g) GROUP BY g ORDER BY g""")
 
 
 def detail(rows,g,view,sku):

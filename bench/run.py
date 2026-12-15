@@ -91,7 +91,7 @@ def ask(role, prompt, model, log, enhanced):
     start = time.monotonic()
     cmd = ["opencode","run","--format","json","--agent","lab-"+role,"-m",model,prompt]
     out = subprocess.run(cmd,cwd=ROOT,capture_output=True,text=True,timeout=420)
-    stats = dict(role=role,skills=skills,seconds=round(time.monotonic()-start,1),calls=0,tokens=0,errors=0)
+    stats = dict(role=role,skills=skills,seconds=round(time.monotonic()-start,1),calls=0,tokens=0,errors=0,trace=[])
     texts = []
     for line in out.stdout.splitlines():
         if not line.startswith("{"):
@@ -106,6 +106,8 @@ def ask(role, prompt, model, log, enhanced):
             stats["tokens"] += sum(t.get(k,0) for k in ("input","output","reasoning"))+sum(t.get("cache",{}).values())
         elif event["type"]=="tool_use" or part.get("type")=="tool":
             if part.get("tool")=="lab_detail":
+                state = part.get("state",{})
+                stats["trace"].append(dict(args=state.get("input",{}),status=state.get("status")))
                 stats["calls"] += 1
                 stats["errors"] += int(part.get("state",{}).get("status")=="error")
         elif event["type"]=="error":

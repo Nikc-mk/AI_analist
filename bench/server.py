@@ -43,7 +43,7 @@ def scan(complex_cases:bool=False) -> list[dict]:
 
 
 View = Literal["summary","sku","cab","brand","manager","warehouse","daily","year","inventory","funnel",
-               "finance","traffic","ads","balance"]
+               "finance","traffic","ads","balance","drivers"]
 
 
 def diagnostics(g, sku, view):
@@ -94,7 +94,8 @@ def diagnostics(g, sku, view):
 @mcp.tool()
 def detail(g: int, view: View = "summary", sku: int = 0, cab: int = 0, brand: int = 0) -> list[dict]:
     """Compare weeks (0=01–07, 1=08–14 June 2026). Groups 31..40: summary or daily only.
-    Groups 1..30: year: same weekdays 364 days earlier.
+    Groups 1..30: year: same weekdays 364 days earlier. drivers: cohorts of changed offers
+    grouped by prior gross margin/unit, price and cost change; only complete weeks.
     daily: last 14 days. Other views: top 6 by absolute change, not total.
     inventory and funnel require a single sku. inventory: zero days across pools, potential GP
     scenario using prior weekdays. funnel: clicks, carts, orders, sales, returns; _pct is 0–100.
@@ -111,6 +112,20 @@ def detail(g: int, view: View = "summary", sku: int = 0, cab: int = 0, brand: in
         return weekly(rows,g,sku,view,cab,brand)
     if cab or brand:
         raise ValueError("cab и brand только для finance, traffic, ads, balance")
+    if view=="drivers":
+        return rows("""WITH offers AS (
+            SELECT sku,cab,sum(units) FILTER(age>=7) q0,sum(units) FILTER(age<7) q1,
+                sum(refunds) FILTER(age<7) returned, max(price-unit_cost) FILTER(age>=7) margin0,
+                max(price) FILTER(age<7)-max(price) FILTER(age>=7) dp,
+                max(unit_cost) FILTER(age<7)-max(unit_cost) FILTER(age>=7) dc,
+                sum(if(age<7,gp,-gp)) change_gp
+            FROM facts WHERE g=? AND age<14 AND (?=0 OR sku=?) GROUP BY sku,cab
+            HAVING count(distinct d)=14
+        )
+        SELECT margin0,dp,dc,sum(q0) units0,sum(q1) units1,sum(returned) refunds,
+               arg_min(sku,struct_pack(change_gp,sku)) worst_sku
+        FROM offers WHERE q0!=q1 OR returned>0 OR dp!=0 OR dc!=0
+        GROUP BY margin0,dp,dc ORDER BY margin0,dp,dc""",[g,sku,sku])
     if view in ("inventory","funnel"):
         return diagnostics(g,sku,view)
     dims = {"summary":"", "year":"", "sku":"sku,", "cab":"cab,fulfillment,",
