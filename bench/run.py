@@ -38,7 +38,26 @@ incomplete — неполная загрузка; normal — нет отклон
 """
 
 
-async def scout(offline=False):
+ADVANCED = """
+Учебный портфель g, две недели 01–07 и 08–14 июня 2026. Только lab_detail(view="summary",g=...)
+по каждому портфелю и при необходимости view="daily". Других срезов для 31–40 нет.
+Сопоставляй предложения по sku, market, scheme. delta = gp1 − gp0 всего портфеля в ₽.
+gp — ВП после сторно, без рекламы. ads — расходы, capital — стоимость снимка запасов.
+В evidence укажи численные вклады, компенсацию, время событий и ограничения вывода.
+Снижение рейтинга или встречные перемещения сами по себе не доказывают причинность.
+Верни только JSON-массив, по одной строке на каждый входной g:
+[{"g":число,"cause":"код","problem":true,"delta":целое_число,"evidence":"факты","action":"действие"}]
+Коды проблем: price_cost — снижение цены и рост себестоимости при стабильных штуках;
+ad_drag — рост затрат на рекламу при снижении прибыльности; fbo_gap — дефицит FBO при наличии FBS;
+overstock — затоваривание при стабильных продажах; loss_promo — убыточная акция;
+rating_drop — падение рейтинга перед падением трафика; late_returns — возврат прошлой недели;
+multiple — одновременно снизились количество и цена, выросла себестоимость.
+Контроль (problem=false): cannibalization — замещение между SKU без потери ВП,
+market_shift — перенос одного товара между площадками без потери ВП.
+"""
+
+
+async def scout(offline=False,complex_cases=False):
     params = StdioServerParameters(command=sys.executable, args=[str(ROOT/"server.py")])
     async with stdio_client(params) as streams, ClientSession(*streams) as client:
         await client.initialize()
@@ -47,7 +66,12 @@ async def scout(offline=False):
             if res.isError:
                 raise RuntimeError(res.content)
             return res.structuredContent["result"]
-        groups = await call("scan")
+        groups = await call("scan",complex_cases=complex_cases)
+        if complex_cases:
+            if offline:
+                from advanced import check
+                return await check(groups,call,PRIVATE)
+            return groups
         for r in groups:
             del r["delta"]  # Models must compute the change, not copy the target.
         if offline:
@@ -150,19 +174,17 @@ def main():
     p.add_argument("--model",default="opencode/deepseek-v4.1-flash-free")
     p.add_argument("--quick",action="store_true",help="Три группы вместо полного набора")
     p.add_argument("--compare",action="store_true",help="Парный тест без скиллов и с методиками проекта")
+    p.add_argument("--advanced",action="store_true",help="10 отдельных портфелей со сложными ситуациями")
     p.add_argument("--offline",action="store_true",help="Проверка всех 30 групп по правилам без LLM")
     args = p.parse_args()
     if args.offline:
-        asyncio.run(scout(True))
+        asyncio.run(scout(True,args.advanced))
         return
-    groups = asyncio.run(scout())
-    signals = [v for v in groups if v["day_count"]<7 or v["gap_mtd"]>0
-               or v["worst_offer_delta"]<0 or v["worst_offer_gp"]<0 or v["gp1"]<v["gp0"]]
-    # Include a quiet group to measure spurious alerts.
-    signals.append(next(v for v in groups if v not in signals))
-    if args.quick:
-        signals = [next(v for v in signals if v["worst_offer_gp"]<0),
-                   next(v for v in signals if v["day_count"]<7),signals[-1]]
+    groups = asyncio.run(scout(complex_cases=args.advanced))
+    if args.advanced:
+        signals = groups[:3] if args.quick else groups
+    else:
+        signals = basic_signals(groups,args.quick)
     base = evaluate(args,signals,False)
     if args.compare:
         enhanced = evaluate(args,signals,True)
@@ -172,23 +194,36 @@ def main():
             print(result["variant"],result["after"],result["tokens"],"токенов",result["seconds"],"с")
 
 
+def basic_signals(groups,quick):
+    signals = [v for v in groups if v["day_count"]<7 or v["gap_mtd"]>0
+               or v["worst_offer_delta"]<0 or v["worst_offer_gp"]<0 or v["gp1"]<v["gp0"]]
+    # Include a quiet group to measure spurious alerts.
+    signals.append(next(v for v in groups if v not in signals))
+    if quick:
+        signals = [next(v for v in signals if v["worst_offer_gp"]<0),
+                   next(v for v in signals if v["day_count"]<7),signals[-1]]
+    return signals
+
+
 def evaluate(args,signals,enhanced):
     start = time.monotonic()
     by_id = {v["g"]:v for v in signals}
     log,raw,final = [],[],[]
     path = PRIVATE / f"report-{time.time_ns()}.json"
-    report = dict(model=args.model,variant="skills" if enhanced else "baseline",
+    report = dict(model=args.model,suite="advanced" if args.advanced else "basic",
+                  variant="skills" if enhanced else "baseline",
                   signals=signals,metrics=log,analyst=raw,critic=final)
     try:
         queue = ask("manager","Расставь ВСЕ группы по приоритету, начиная с убытков. "
                     "Верни только массив целых номеров g без пропусков и повторов. "
-                    "gap_mtd — отставание от плана, day_count<7 — неполная загрузка.\n"
+                    +("ads — расходы, capital — запасы в рублях.\n" if args.advanced else
+                      "gap_mtd — отставание от плана, day_count<7 — неполная загрузка.\n")
                     +json.dumps(signals,ensure_ascii=False),args.model,log,enhanced)
         if sorted(queue)!=sorted(by_id):
             raise ValueError("Неполная очередь менеджера: "+str(queue))
         for i in range(0,len(queue),3):
             ids = queue[i:i+3]
-            task = CONTRACT+"\nГруппы: "+json.dumps([by_id[g] for g in ids],ensure_ascii=False)
+            task = (ADVANCED if args.advanced else CONTRACT)+"\nГруппы: "+json.dumps([by_id[g] for g in ids],ensure_ascii=False)
             analysis = ask("analyst",task,args.model,log,enhanced)
             validate(analysis,ids)
             raw.extend(analysis)
@@ -199,7 +234,7 @@ def evaluate(args,signals,enhanced):
             final.extend(reviewed)
         # Only the evaluator reads the key, after all model calls.
         truth = json.loads((PRIVATE/"answers.json").read_text())
-        keys = truth["answers"]
+        keys = truth["advanced" if args.advanced else "answers"]
         evaluated = set(map(str,by_id))
         if not args.quick:
             evaluated.update(g for g,v in keys.items() if v["cause"]!="normal")

@@ -6,6 +6,7 @@ import random
 import sys
 
 import duckdb
+import advanced
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "private"
@@ -89,6 +90,7 @@ def build(seed):
                  (DATE '2026-06-14'-d) age FROM sales s JOIN catalog USING(sku);
         """)
         c.execute((ROOT/"cube.sql").read_text(encoding="utf-8"))
+        extra_answers = advanced.build(c,rng)
         # Gold uses independent analytic expectations, not the MCP aggregation queries.
         answers = {}
         for cause, g in targets.items():
@@ -108,7 +110,7 @@ def build(seed):
                 problem=cause not in ("normal","transfer","seasonal","incomplete"))
         print(c.execute("SELECT count(*),min(d),max(d),count(distinct cab) FROM sales").fetchone())
     os.replace(tmp, DB)
-    KEY.write_text(json.dumps({"seed":seed,"answers":answers},indent=2))
+    KEY.write_text(json.dumps({"seed":seed,"answers":answers,"advanced":extra_answers},indent=2))
     config = {"$schema":"https://opencode.ai/config.json","mcp":{"servers":{"lab":{
         "type":"local","codemode":False,"command":[sys.executable,str(ROOT/"server.py")]
     }}}}

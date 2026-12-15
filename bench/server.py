@@ -4,8 +4,10 @@ from typing import Literal
 
 import duckdb
 if __package__:
+    from . import advanced
     from .measures import weekly
 else:
+    import advanced
     from measures import weekly
 from mcp.server.fastmcp import FastMCP
 
@@ -21,8 +23,10 @@ def rows(sql, args=()):
 
 
 @mcp.tool()
-def scan() -> list[dict]:
+def scan(complex_cases:bool=False) -> list[dict]:
     """All 30 groups. g=market/category key. GP in RUB, previous/current weeks, MTD plan gap. Check days first."""
+    if complex_cases:
+        return advanced.scan(rows)
     return rows("""
     WITH weekly AS (
       SELECT g,cab,sku,sum(gp) FILTER(age>=7) a,sum(gp) FILTER(age<7) b,
@@ -89,15 +93,20 @@ def diagnostics(g, sku, view):
 
 @mcp.tool()
 def detail(g: int, view: View = "summary", sku: int = 0, cab: int = 0, brand: int = 0) -> list[dict]:
-    """Compare weeks (0=01–07, 1=08–14 June 2026). year: same weekdays 364 days earlier.
+    """Compare weeks (0=01–07, 1=08–14 June 2026). Groups 31..40: summary or daily only.
+    Groups 1..30: year: same weekdays 364 days earlier.
     daily: last 14 days. Other views: top 6 by absolute change, not total.
     inventory and funnel require a single sku. inventory: zero days across pools, potential GP
     scenario using prior weekdays. funnel: clicks, carts, orders, sales, returns; _pct is 0–100.
     finance, traffic, ads, balance: weekly BIM labels, ratios as fractions. Only these support
     optional cab and brand filters. Plan is null below group. Cube CTR = carts/shows.
     stock is closing balance. Optional sku=0 means all. summary includes category plans only without SKU filter."""
-    if not 1 <= g <= 30 or not 0 <= sku <= 1000:
-        raise ValueError("g=1..30, sku=0..1000")
+    if not 1 <= g <= 40 or not 0 <= sku <= 1000:
+        raise ValueError("g=1..40, sku=0..1000")
+    if g>30:
+        if cab or brand:
+            raise ValueError("Группы 31–40: только фильтр sku")
+        return advanced.detail(rows,g,view,sku)
     if view in ("finance","traffic","ads","balance"):
         return weekly(rows,g,sku,view,cab,brand)
     if cab or brand:

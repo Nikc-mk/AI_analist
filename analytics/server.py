@@ -153,14 +153,17 @@ def report(data,start,end,plan,stats):
 
 @mcp.tool()
 def demo(group:int, stats:bool=True,
-         view:Literal["trend","sku","cab","warehouse","daily","year","finance","traffic","ads","balance","inventory","funnel"]="trend",
+         view:Literal["trend","summary","sku","cab","warehouse","daily","year","finance","traffic","ads","balance","inventory","funnel"]="trend",
          sku:int=0,cab:int=0,brand:int=0) -> dict:
-    """Synthetic DuckDB only. trend: 84 days for group; sku: top changes; inventory/funnel: one sku.
+    """Synthetic DuckDB only. Groups 31..40: summary (default) or daily only. Groups 1..30:
+    trend: 84 days for group; sku: top changes; inventory/funnel: one sku.
     finance/traffic/ads/balance: weekly BIM measures, fractions; optional sku/cab/brand filters.
     Week 0: 1–7 June 2026, 1: 8–14 June 2026. year: 364 days earlier."""
     import duckdb
-    if not 1<=group<=30:
-        raise ValueError("group=1..30")
+    if not 1<=group<=40:
+        raise ValueError("group=1..40")
+    if group>30 and view=="trend":
+        view="summary"
     if view!="trend":
         from bench.server import detail
         return {"source":"DEMO","group":group,"view":view,"sku":sku,"cab":cab,"brand":brand,

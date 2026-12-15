@@ -51,6 +51,12 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         params = StdioServerParameters(command=sys.executable,args=[str(server.HERE/"server.py")])
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
             await client.initialize()
+            response = await client.call_tool("demo",{"group":31,"view":"summary"})
+            self.assertFalse(response.isError,response.content)
+            paired = (response.structuredContent or json.loads(response.content[0].text))["result"]
+            self.assertEqual([r["week_id"] for r in paired],[0,1,0,1])
+            for row in paired:
+                self.assertEqual(row["gp_less_ads"],row["revenue"]-row["cogs"]-row["ads"])
             # At most one group is incomplete, regardless of seed.
             for g in (1,2):
                 res = await client.call_tool("demo",{"group":g})
