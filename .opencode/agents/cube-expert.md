@@ -5,6 +5,7 @@ steps: 18
 permissions:
   - {action: "*", resource: "*", effect: deny}
   - {action: read, resource: "knowledge/**", effect: allow}
+  - {action: read, resource: ".opencode/CONNECTORS.md", effect: allow}
   - {action: read, resource: "audit/**", effect: allow}
   - {action: skill, resource: "ssas-model-expert", effect: allow}
   - {action: skill, resource: "dax-query", effect: allow}

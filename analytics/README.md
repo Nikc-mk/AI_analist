@@ -1,4 +1,6 @@
-# Analytics Superpowers: WSL + Windows
+# Analytics MCP: Linux и WSL
+
+На отдельной Linux-машине начни с [установки без sudo](#отдельная-машина-linux-с-opencode). Для учебных запросов сначала подготовь [DuckDB](../bench/README.md). Ветка SSAS на схеме ниже относится к WSL и локальному клиенту Windows.
 
 ## Как агент выполняет расчёт
 
@@ -22,6 +24,7 @@ Python проверяет заголовки, усечение, BLANK, полн�
 | Инструмент | Вход | Результат |
 |---|---|---|
 | `analytics_demo` | `group`: 1–30, `stats`: true/false | Учебные недельные суммы и изменение. При `stats=true` — анализ 84 дней |
+| `analytics_demo` | `group`: 1–30, `view="catalog"` или `view="bim"` | Список имён или срез по `dimensions` и `measures` внутри указанной группы. [Пример запроса](../bench/README.md#запрос-по-именам-из-modelbim) |
 | `analytics_demo` | `group`: 31–40, `view="summary"` или `"daily"` | [Десять сложных ситуаций](../bench/README.md), две недели по двум предложениям |
 | `analytics_demo` с `view` | `sku` для поиска лидеров, `inventory` и `funnel` для отдельного товара, `finance`, `traffic`, `ads`, `balance` для мер BIM | [Срезы и единицы](../bench/README.md). Например, `{"group":24,"view":"funnel","sku":301}` для seed 42. |
 | `analytics_investigate` | `market`, `end_date` (закрытая дата YYYY-MM-DD), `mode=weekly` | Две недели, дельты. Дополнительные строковые фильтры: `category` (ПЛАН код), `brand`, `item` (Товар_Но), `cabinet` |
