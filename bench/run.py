@@ -20,13 +20,13 @@ SKILLS = {
     "critic": ["analytics-superpowers","data-validation","hypothesis-testing"],
 }
 CONTRACT = """
-Данные учебные. g — канал × маркетплейс × ПЛАН код. Каналы CL и ECOM анализируй раздельно.
+Данные учебные. g — канал × маркетплейс × схема работы × ПЛАН код. Каналы CL и ЕКОМ анализируй раздельно.
 category=N означает ПЛАН код PN; sku = 'Справочник товар'[Товар_Но]. 0 и 1 — недели 01–07 и 08–14 июня 2026.
 gp=ВП=оборот−себестоимость, руб.; delta=gp1−gp0 всей группы, не сумма убытка SKU.
 units — продажи до возвратов, qty после, impressions — показы. day_count — загруженные дни второй недели.
 Для одного sku из view=sku проверь view=inventory и view=funnel (показы → клики → корзина → заказ → продажи).
 При наличии ищи этап просадки, отличай заказы от выкупа. В funnel _pct в процентах, cube_ctr_pct=корзины/показы.
-Для сверки мер доступны finance, traffic, balance и ads (доли от 0 до 1). Дневной план только на группе, не на кабинете или схеме.
+Для сверки мер доступны finance, traffic, balance и ads (доли от 0 до 1). Дневной план только на группе, не на кабинете.
 gap_mtd=план ВП минус факт за обе недели. worst_offer_gp и worst_offer_delta — минимумы по SKU × кабинет.
 Верни только JSON-массив, по одной строке на каждый входной g:
 [{"g":число,"cause":"код","problem":true,"delta":целое_число_или_null,"evidence":"факты","action":"действие"}]
@@ -167,7 +167,7 @@ def draft(final,by_id):
     for r in final:
         group = by_id[r["g"]]
         label = "Проверить" if r["problem"] else "Контроль"
-        scope = bim_names.label(group["market"],group["category"],r["g"]>30,group["channel"])
+        scope = bim_names.label(group["market"],group["category"],r["g"]>30,group["channel"],group.get("scheme"))
         lines.append(f"## {label}: {scope} ({r['cause']})")
         if group["day_count"]<7:
             lines.append("Неполная загрузка: вывод о размере потери отложен.")
@@ -216,7 +216,7 @@ def basic_signals(groups,quick):
 
 
 def channel_batches(args,signals,log,enhanced):
-    for channel in ("CL","ECOM"):
+    for channel in bim_names.CHANNELS:
         group = [s for s in signals if s["channel"]==channel]
         if not group:
             continue

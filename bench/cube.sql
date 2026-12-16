@@ -47,7 +47,7 @@ CREATE VIEW "Справочник кабинеты" AS
 SELECT DISTINCT 'A'||cab dim_key, market "Маркетплейс", 'Кабинет '||cab "Кабинет",
        fulfillment "Схема работы", channel "Канал"
 FROM sales JOIN segments USING(g)
-UNION ALL SELECT DISTINCT 'MP:'||market||':'||channel,market,NULL,NULL,channel FROM segments;
+UNION ALL SELECT DISTINCT 'MP:'||market||':'||channel||':'||scheme,market,NULL,scheme,channel FROM segments;
 
 CREATE VIEW "Справочник склад МП" AS
 SELECT DISTINCT 'W'||warehouse dim_key, warehouse "Код склада", 'Склад '||warehouse "Склад",
@@ -76,7 +76,7 @@ SELECT d posting_date,acc mp_acc_key,item item_no,qty sales_qty,revenue sales_am
        cogs cost_amount,gp profit_amount FROM offer_day;
 
 CREATE VIEW "План продажи МП" AS
-SELECT d report_date,'MP:'||market||':'||channel source_base_marketplace_name_sales_model_key,
+SELECT d report_date,'MP:'||market||':'||channel||':'||scheme source_base_marketplace_name_sales_model_key,
        'P'||category plan_code,plan_revenue sales_amount,plan_gp gross_profit
 FROM plans JOIN segments USING(g);
 

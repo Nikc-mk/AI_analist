@@ -8,7 +8,7 @@ import time
 from blind import save
 import proof
 import run
-from bim_names import METRICS
+from bim_names import CHANNELS, METRICS
 
 
 MODEL = "litellm/quality-model"
@@ -20,7 +20,9 @@ METHODS = ("root-cause-analysis","hypothesis-testing","financial-impact","invent
 METHOD_FILES = [run.ROOT.parent/".opencode"/"skills"/name/"SKILL.md" for name in METHODS]
 CONTEXT = """Синтетика. Каждый id независим, только один канал за сессию. Пары [было,стало] за
 1–7 и 8–14 июня 2026. Исключения: plan=[сумма дневных планов,факт] за 1–14 июня
-по каналу, площадке и ПЛАН коду, не по товару; bridge и drivers (кроме focus_gp) —
+по каналу, площадке, схеме работы и ПЛАН коду, не по товару. В plan ключи gp и rev — итог,
+FBO_gp, FBS_rev и аналогичные — его части. Не складывай итог с частями. При scheme_plan
+сошлись на отстающей схеме, даже если итог выполнен. bridge и drivers (кроме focus_gp) —
 от нуля до значения; year — те же дни недели год назад. ВП gp = rev − cost, без рекламы.
 units до возвратов, refunds возвраты, shows показы, clicks переходы, carts корзины, orders заказы.
 base и portfolio — весь срез, declining — все снижения предложений, other — остальные.
@@ -194,7 +196,7 @@ def investigate(cards,arm,sessions,policy,common=False):
     if arm=="A2":
         methods = "\n".join(f.read_text(encoding="utf-8").split("---",2)[-1] for f in METHOD_FILES)
         methods += "\nПрименяй методики к доступным срезам, без инструментов. Формат задания ниже обязателен.\n"
-    for channel in ("CL","ECOM",None):
+    for channel in (*CHANNELS,None):
         group = [c for c in cards if c["channel"]==channel]
         for offset in range(0,len(group),BATCH):
             batch = group[offset:offset+BATCH]

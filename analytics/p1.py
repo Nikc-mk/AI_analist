@@ -3,7 +3,11 @@ from collections import defaultdict
 from math import ceil, isfinite
 
 
-CHANNELS = ("CL", "ECOM")
+if __package__:
+    from .scope import CHANNELS, COMBINATIONS
+else:
+    from scope import CHANNELS, COMBINATIONS
+
 TARGET = .80
 
 
@@ -165,7 +169,22 @@ def checked_facts(gp, rows, result):
     return facts
 
 
-def financial(channel, gp, rows, plan=None, year=None):
+def check_scheme_plans(rows, plan, scheme_plans):
+    """Plan and fact must cover the same market, schemes and MTD window."""
+    if not plan or len({r["market"] for r in rows})!=1 or set(scheme_plans)!={r["scheme"] for r in rows}:
+        raise ValueError("Разные границы плана и факта по схемам работы")
+    for metric in ("gp","rev"):
+        for p in scheme_plans.values():
+            value = p[metric]
+            if abs(value["plan"]-value["actual"]-value["gap"])>.010001:
+                raise ValueError("Разрыв по схеме работы не совпадает с планом и фактом")
+        for field in ("plan","actual"):
+            if abs(sum(p[metric][field] for p in scheme_plans.values())-plan[metric][field])>.010001:
+                raise ValueError("Сумма по схемам работы не совпадает с итогом MTD")
+    return {s:p["gp"]["gap"] for s,p in scheme_plans.items() if p["gp"]["gap"]>0}
+
+
+def financial(channel, gp, rows, plan=None, year=None, scheme_plans=None):
     """Source-independent checks shared with analytics_investigate(mode='p1')."""
     if channel not in CHANNELS:
         raise ValueError("Нужен один канал")
@@ -175,6 +194,8 @@ def financial(channel, gp, rows, plan=None, year=None):
     for row in rows:
         if row.get("channel") != channel:
             raise ValueError("Обнаружен другой канал")
+        if ("market" in row or "scheme" in row) and (channel,row.get("market"),row.get("scheme")) not in COMBINATIONS:
+            raise ValueError("Недопустимое сочетание канала, площадки и схемы работы")
         for k, pair in row.items():
             if k in ("key","sku","channel","market","scheme","cab"):
                 continue
@@ -187,6 +208,7 @@ def financial(channel, gp, rows, plan=None, year=None):
     negative = min(r["gp"][1] for r in rows)
     delta = change(gp)
     gap = plan["gp"]["gap"] if plan else 0
+    shortfalls = check_scheme_plans(rows,plan,scheme_plans) if scheme_plans is not None else {}
     flags = []
     if negative < 0:
         flags.append("A01")
@@ -194,14 +216,14 @@ def financial(channel, gp, rows, plan=None, year=None):
         flags.append("A02")
         if change(total(rows,"rev")) > 0:
             flags.append("A03")
-    if gap > 0:
+    if gap > 0 or shortfalls:
         flags.append("A04")
     checks = []
     if negative < 0:
         checks.append("Сверить возвраты, дату себестоимости и убыточные предложения")
     if detail["offsets"] and detail["declines"]:
         checks.append("Сопоставить предложения одного товара по кабинетам до вывода о потере")
-    if gap > 0:
+    if gap > 0 or shortfalls:
         checks.append("Сверить плановые оборот и маржинальность даже при стабильной недельной ВП")
     if repeats(gp,year):
         checks.append("Динамика похожа на прошлогоднюю; проверить календарь и независимые причины")
@@ -213,6 +235,12 @@ def financial(channel, gp, rows, plan=None, year=None):
                   similar_year=repeats(gp,year), stages=breakdown(rows))
     diagnostics(rows,result)
     result["checked_facts"] = checked_facts(gp,rows,result)
+    if scheme_plans is not None:
+        result.update(plan_by_scheme=scheme_plans,scheme_shortfalls=shortfalls)
+        if len(scheme_plans)>1:
+            result["checked_facts"].extend(
+                f"{s} · ВП MTD: план {p['gp']['plan']} ₽, факт {p['gp']['actual']} ₽, "
+                f"план − факт {p['gp']['gap']} ₽." for s,p in scheme_plans.items())
     return result
 
 
@@ -295,14 +323,28 @@ def prepare(case):
     rows = case["rows"]
     for k in ("rev","cost","units","refunds"):
         base[k] = total(rows,k)
-    plan = None
+    plan = scheme_plans = None
     if "plan" in case:
         # Both weeks of this lab are exactly the MTD window, not a generic MTD rule.
         plan = plan_bridge(sum(gp),sum(base["rev"]),*case["plan"])
         views["plan"] = {k:[plan[k]["plan"],plan[k]["actual"]] for k in ("gp","rev")}
+        schemes = {r["scheme"] for r in rows}
+        targets = case.get("plan_by_scheme")
+        if targets is None and len(schemes)==1:
+            targets = {next(iter(schemes)):case["plan"]}
+        if not targets or set(targets)!=schemes:
+            raise ValueError("Нет отдельного дневного плана для каждой схемы")
+        scheme_plans = {}
+        for s in sorted(schemes):
+            part = [r for r in rows if r["scheme"]==s]
+            local = plan_bridge(sum(total(part,"gp")),sum(total(part,"rev")),*targets[s])
+            scheme_plans[s] = local
+            if len(schemes)>1:
+                for k in ("gp","rev"):
+                    views["plan"][f"{s}_{k}"] = [local[k]["plan"],local[k]["actual"]]
     if "year" in case:
         views["year"] = {"gp":case["year"]}
-    detail = financial(case["channel"],gp,rows,plan,case.get("year"))
+    detail = financial(case["channel"],gp,rows,plan,case.get("year"),scheme_plans)
     views.update(driver_views(rows,detail))
     if "inventory" in views and "capital" in views["inventory"]:
         detail["stock_value"] = views["inventory"]["capital"]
@@ -346,13 +388,14 @@ def diagnose(v):
         return "limited"
     d = diff("base","gp")
     gap = "plan" in v and diff("plan","gp") < 0
+    local_gap = any(k.endswith("_gp") and change(values)<0 for k,values in v.get("plan",{}).items())
     loss = diff("drivers","declines")
     if diff("drivers","min_gp") < 0:
         if diff("base","refunds") > 0:
             return "returns"
         return "loss_promo" if diff("terms","promo") == 1 else "negative"
-    if gap and d >= 0:
-        return "plan"
+    if (gap or local_gap) and d >= 0:
+        return "plan" if gap else "scheme_plan"
     if d >= 0 and loss:
         if d > 0:
             return "hidden"
@@ -390,9 +433,13 @@ def diagnose(v):
 
 def priority(detail):
     """Comparable ruble magnitudes, never add plan, loss, weekly change or inventory."""
-    gap = detail.get("plan") and detail["plan"]["gp"]["gap"]
-    if gap and gap > max(0,-detail["delta"],-detail.get("min_offer_gp",0)):
-        return ("gap_mtd",gap)
+    if detail.get("plan"):
+        kind,gap = "gap_mtd",detail["plan"]["gp"]["gap"]
+        for scheme,amount in sorted(detail.get("scheme_shortfalls",{}).items()):
+            if amount>gap:
+                kind,gap = "gap_mtd:"+scheme,amount
+        if gap > max(0,-detail["delta"],-detail.get("min_offer_gp",0)):
+            return (kind,gap)
     if detail.get("min_offer_gp",0) < min(0,detail["delta"]):
         return ("negative",-detail["min_offer_gp"])
     if detail["delta"] < 0:

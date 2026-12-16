@@ -29,7 +29,7 @@ SUITES = ("dev","closed")
 def fingerprint():
     root = run.ROOT
     files = [*sorted(root.glob("*.py")),root/"cube.sql",root/"requirements.txt",
-             root/".opencode/agents/lab-blind.md",root.parent/"analytics/p1.py",
+             root/".opencode/agents/lab-blind.md",root.parent/"analytics/p1.py",root.parent/"analytics/scope.py",
              root.parent/"AGENTS.md",root.parent/"knowledge/rules.md",*ai.METHOD_FILES]
     return ai.digest([p.read_text(encoding="utf-8") for p in files])
 
@@ -155,7 +155,7 @@ def evaluate(cards,gold,traces):
                 raise ValueError("Невязка независимого финансового эталона "+c["id"])
             checks += 1
     groups = {ch:[c["id"] for c in cards if c["channel"]==ch] for ch in p1.CHANNELS}
-    groups["main"] = groups["CL"]+groups["ECOM"]
+    groups["main"] = groups["CL"]+groups["ЕКОМ"]
     groups["masked"] = [c["id"] for c in cards if not c["channel"]]
     arms = {"P1":{}}
     for name in ("A1","A2"):
@@ -224,6 +224,27 @@ def rub(v):
     return f"{v:,.2f}".replace(","," ").removesuffix(".00")+" ₽"
 
 
+def plan_lines(detail):
+    plans = [("все кабинеты",detail["plan"])]
+    if len(detail["plan_by_scheme"])>1:
+        plans.extend(("в том числе "+s,p) for s,p in detail["plan_by_scheme"].items())
+    for label,plan in plans:
+        for k,title in (("gp","ВП"),("rev","Оборот")):
+            n = plan[k]
+            rate = f"{n['completion']:.2%}" if n["completion"] is not None else "не рассчитывается"
+            yield (f"{title} MTD 1–14 июня, {label}: план {rub(n['plan'])}, факт {rub(n['actual'])}, "
+                   f"план − факт {rub(n['gap'])}, выполнение {rate}.")
+
+
+def plan_alert(c):
+    detail = c["detail"]
+    text = "ВП, план − факт: "+rub(detail["plan"]["gp"]["gap"])
+    if len(detail["plan_by_scheme"])>1:
+        text += "; отставание по схемам: "+", ".join(
+            f"{s} {rub(v)}" for s,v in detail["scheme_shortfalls"].items())
+    return text
+
+
 def report_card(c,a,anonymous=False):
     d = c["detail"]
     answer = a["decision"]
@@ -233,11 +254,7 @@ def report_card(c,a,anonymous=False):
                  +proof.RULES[answer["cause"]][0]+f". Статус: {answer['status']}{origin}.")
     if d["plan"]:
         p = d["plan"]
-        for k,title in (("gp","ВП"),("rev","Оборот")):
-            n = p[k]
-            rate = f"{n['completion']:.1%}" if n["completion"] is not None else "не рассчитывается"
-            lines.append(f"{title} MTD 1–14 июня, все кабинеты: план {rub(n['plan'])}, факт {rub(n['actual'])}, "
-                         f"план − факт {rub(n['gap'])}, выполнение {rate}.")
+        lines.extend(plan_lines(d))
         if "margin_gap" in p:
             lines.append(f"Рентабельность ВП: план {p['plan_margin']:.2%}, факт {p['margin']:.2%}. "
                          f"Вклады в разрыв: оборот {rub(p['turnover_gap'])}, маржа {rub(p['margin_gap'])}.")
@@ -295,7 +312,7 @@ def documents(report):
                           f"{m['diagnosis']}|{m['supported']}|{m['invalid']}|{m['fallback']}|")
         for ch,ranking in data["ranking"].items():
             blocks = [report_card(cards[i],data["answers"][i]) for i in ranking[:3]]
-            deferred = [f"- {i}: разрыв {rub(c['detail']['plan']['gp']['gap'])}; {data['answers'][i]['selection']}."
+            deferred = [f"- {i} · {c['label']}: {plan_alert(c)}; {data['answers'][i]['selection']}."
                         for i,c in cards.items() if c["channel"]==ch and "A04" in c["detail"]["flags"]
                         and i not in ranking[:3]]
             if deferred:
@@ -314,8 +331,8 @@ def documents(report):
         if c["detail"].get("focus"):
             review.append("Проверенное предложение: "+c["detail"]["focus"])
         if "A04" in c["detail"]["flags"]:
-            p = c["detail"]["plan"]["gp"]
-            review.append(f"A04, ВП MTD: план {rub(p['plan'])}, факт {rub(p['actual'])}, разрыв {rub(p['gap'])}.")
+            review.append("A04: "+plan_alert(c))
+            review.extend(plan_lines(c["detail"]))
         for arm,data in result["arms"].items():
             a = data["answers"][i]
             review += [f"- {arm}: {a['origin']}, {a['selection']}, {a['raw']['answer'].get('cause','нет ответа')}; "

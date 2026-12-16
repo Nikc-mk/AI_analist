@@ -5,7 +5,7 @@ weekly ledger and the solver. Cross 21 primary stories with five economic contex
 """
 import random
 
-from bim_names import label
+from bim_names import CHANNELS, MATRIX, label
 
 
 def stories(q, m):
@@ -74,11 +74,18 @@ def generate(seed):
     rng.shuffle(tasks)
     cases,answers = [],{}
     for n,(q,m,cause,problem,delta,opts,extra) in enumerate(tasks,1):
-        channel = rng.choice(("CL","ECOM"))
-        market = rng.choice(("Ozon","WB","Яндекс Маркет"))
+        channel = rng.choice(CHANNELS)
+        market = rng.choice(("OZON","WB","YD"))
+        if cause=="fbo_gap":
+            channel,market = "ЕКОМ","YD" if market=="YD" else "OZON"
+            scheme = "FBO"
+        else:
+            choices = MATRIX[channel,market]
+            scheme = choices[n%len(choices)]
         ref = f"{channel}-X{n:03}"
         item = rng.randrange(1000,9000)
-        case = dict(id=ref,channel=channel,label=label(market,n,channel=channel),
+        case = dict(id=ref,channel=channel,label=label(market,n,channel=channel,
+                    scheme="FBO+FBS" if cause=="fbo_gap" else scheme),
                     days=opts.get("calendar",[7,7]))
         cases.append(case)
         answers[ref] = dict(cause=cause,problem=problem,delta=delta)
@@ -93,8 +100,9 @@ def generate(seed):
             stock = 0 if params.get("out") else params.get("stock",2*q)
             sku = item if opts.get("same") and k==1 else item+k
             cab = k+1
-            row = dict(key=f"{market}/{cab}/{sku}",channel=channel,sku=sku,market=market,
-                       scheme=opts.get("scheme","FBO") if k==1 else "FBO",cab=cab,
+            current = opts.get("scheme",scheme) if k==1 else scheme
+            row = dict(key=f"{market}/{cab}/{current}/{sku}",channel=channel,sku=sku,market=market,
+                       scheme=current,cab=cab,
                        units=[q,units],refunds=[0,refunds],price=[4*m,price],unit_cost=[3*m,cost],
                        gp=[q*m,net*(price-cost)],cost=[3*q*m,net*cost],rev=[4*q*m,net*price],
                        shows=[20*q,params.get("shows",20*q)],clicks=[4*q,params.get("clicks",4*q)],
@@ -110,9 +118,13 @@ def generate(seed):
         case["gp"] = [sum(r["gp"][j] for r in rows) for j in (0,1)]
         case["year"] = [3*q*m, (5*q*m//2 if opts.get("season") else
                                2*q*m if opts.get("prior") else 3*q*m)]
-        # Sum separate daily plans (14 complete dates, only at the case grain).
-        case["plan"] = []
-        for target in (6*q*m+opts.get("gap",0),24*q*m+opts.get("rev_gap",0)):
-            whole,extra = divmod(target,14)
-            case["plan"].append(sum(whole+(i < extra) for i in range(14)))
+        # The two-scheme portfolio has independent targets for FBO and FBS.
+        targets = {"FBO":2,"FBS":1} if cause=="fbo_gap" else {scheme:3}
+        plans = {s:[] for s in targets}
+        for base,gap in ((2*q*m,opts.get("gap",0)),(8*q*m,opts.get("rev_gap",0))):
+            for s,weight in targets.items():
+                whole,remainder = divmod(weight*base+gap,14)
+                plans[s].append(sum(whole+(i < remainder) for i in range(14)))
+        case["plan_by_scheme"] = plans
+        case["plan"] = [sum(pair[k] for pair in plans.values()) for k in (0,1)]
     return cases,answers

@@ -74,8 +74,8 @@ STOCK = {
 PLAN = {
     "Оборот план, руб":"plan_rev",
     "Прибыль валовая план, руб":"plan_gp",
-    "Оборот ВП, %":'"Оборот факт API, руб"/nullif(plan_rev,0)',
-    "Прибыль валовая ВП, %":'"Прибыль валовая факт API, руб"/nullif(plan_gp,0)',
+    "Оборот ВП, %":'IF(plan_rev>0,"Оборот факт API, руб"/plan_rev,NULL)',
+    "Прибыль валовая ВП, %":'IF(plan_gp>0,"Прибыль валовая факт API, руб"/plan_gp,NULL)',
 }
 GROUPS = {"finance":SALES,"traffic":FUNNEL,"ads":ADS,"balance":STOCK}
 

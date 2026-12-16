@@ -5,11 +5,11 @@ from typing import Literal
 import duckdb
 if __package__:
     from . import advanced
-    from .bim_names import DIMENSIONS, MEASURES, PLAN_SCOPE, named_row, query
+    from .bim_names import Channel, DIMENSIONS, MEASURES, PLAN_SCOPE, named_row, query
     from .measures import weekly
 else:
     import advanced
-    from bim_names import DIMENSIONS, MEASURES, PLAN_SCOPE, named_row, query
+    from bim_names import Channel, DIMENSIONS, MEASURES, PLAN_SCOPE, named_row, query
     from measures import weekly
 from mcp.server.fastmcp import FastMCP
 
@@ -26,22 +26,27 @@ def rows(sql, args=()):
 
 @mcp.tool()
 def scan(complex_cases:bool=False) -> list[dict]:
-    """Compact exam protocol. g = Канал × Маркетплейс × ПЛАН код. Use bim_scan for original names."""
+    """Compact exam protocol. g = Канал × Маркетплейс × Схема работы × ПЛАН код. Use bim_scan for original names."""
     if complex_cases:
         return advanced.scan(rows)
-    return rows("""
+    result = rows("""
     WITH weekly AS (
       SELECT g,cab,sku,sum(gp) FILTER(age>=7) a,sum(gp) FILTER(age<7) b,
              count(DISTINCT d) FILTER(age<7) AS day_count,
              sum(revenue) FILTER(age<7) - sum(revenue) FILTER(age>=7) dr
         FROM facts WHERE age<14 AND g BETWEEN 1 AND 30 GROUP BY g,cab,sku
-    ), p AS (SELECT g,sum(plan_gp) plan FROM plans WHERE d>=DATE '2026-06-01' GROUP BY g)
-    SELECT g,market,channel,category,min(day_count) AS day_count,sum(a) gp0,sum(b) gp1,
+    ), p AS (SELECT g,sum(plan_gp) plan FROM plans
+        WHERE d BETWEEN DATE '2026-06-01' AND DATE '2026-06-14' GROUP BY g
+        HAVING count(*)=14 AND count(plan_gp)=14 AND count(plan_revenue)=14)
+    SELECT g,market,channel,scheme,category,min(day_count) AS day_count,sum(a) gp0,sum(b) gp1,
            sum(b-a) delta,sum(dr) revenue_change,plan-sum(a+b) gap_mtd,
            min(b) worst_offer_gp,min(b-a) worst_offer_delta
-    FROM weekly JOIN segments USING(g) JOIN p USING(g)
-    GROUP BY g,market,channel,category,plan ORDER BY g
+    FROM weekly JOIN segments USING(g) LEFT JOIN p USING(g)
+    GROUP BY g,market,channel,scheme,category,plan ORDER BY g
     """)
+    if any(r["gap_mtd"] is None for r in result):
+        raise ValueError("Нет полного дневного плана для всех групп")
+    return result
 
 
 View = Literal["summary","sku","cab","brand","manager","warehouse","daily","year","inventory","funnel",
@@ -99,7 +104,7 @@ def detail(g: int, view: View = "summary", sku: int = 0, cab: int = 0, brand: in
     offers, inventory, funnel, ads, returns or rating.
     Groups 1..30: year: same weekdays 364 days earlier. drivers: cohorts of changed offers
     grouped by prior gross margin/unit, price and cost change; only complete weeks.
-    daily: last 14 days. Other views: top 6 by absolute change, not total.
+    daily: last 14 days, including daily plans only without SKU filter. Other views: top 6 by absolute change, not total.
     inventory and funnel require a single sku. inventory: zero days across pools, potential GP
     scenario using prior weekdays. funnel: clicks, carts, orders, sales, returns; _pct is 0–100.
     finance, traffic, ads, balance: weekly BIM labels, ratios as fractions. Only these support
@@ -146,9 +151,18 @@ def detail(g: int, view: View = "summary", sku: int = 0, cab: int = 0, brand: in
     where = "g=? AND age BETWEEN ? AND ? AND (?=0 OR sku=?)"
     args = [g,offset,offset+13,sku,sku]
     if view=="daily":
-        return rows(f"""SELECT strftime(d,'%Y-%m-%d') day_id,sum(gp) gp,sum(revenue) revenue,
+        actual = f"""SELECT d,sum(gp) gp,sum(revenue) revenue,
             sum(qty) qty,sum(refunds) refunds,sum(stock) stock,sum(impressions) AS impressions
-            FROM facts WHERE {where} GROUP BY d ORDER BY d""",args)
+            FROM facts WHERE {where} GROUP BY d"""
+        if sku:
+            return rows(f"SELECT d::VARCHAR day_id,* EXCLUDE(d) FROM ({actual}) ORDER BY d",args)
+        # Compare whole-scope daily totals only. Keep the plan visible even on missing sales days.
+        return rows(f"""WITH actual AS ({actual})
+            SELECT d::VARCHAR day_id,channel,market,scheme,category,gp,revenue,qty,refunds,stock,
+                   impressions,plan_gp,plan_revenue
+            FROM calendar CROSS JOIN (SELECT * FROM segments WHERE g=?) s
+            LEFT JOIN actual USING(d) LEFT JOIN plans USING(d,g)
+            WHERE age BETWEEN 0 AND 13 ORDER BY d""",[*args,g])
     fields = []
     for k, op in enumerate([">=","<"]):
         condition = f"age{op}{offset+7}"
@@ -160,13 +174,17 @@ def detail(g: int, view: View = "summary", sku: int = 0, cab: int = 0, brand: in
         FROM facts WHERE {where} GROUP BY ALL)
         SELECT *,gp1-gp0 delta FROM t ORDER BY abs(gp1-gp0) DESC,1 LIMIT 6""",args)
     if view=="summary" and not sku and result:
-        result[0].update(rows("""SELECT sum(plan_gp) plan_gp_mtd,sum(plan_revenue) plan_revenue_mtd
-             FROM plans WHERE g=? AND d>=DATE '2026-06-01'""",[g])[0])
+        target = rows("""SELECT sum(plan_gp) plan_gp_mtd,sum(plan_revenue) plan_revenue_mtd
+             FROM plans WHERE g=? AND d BETWEEN DATE '2026-06-01' AND DATE '2026-06-14'
+             HAVING count(*)=14 AND count(plan_gp)=14 AND count(plan_revenue)=14""",[g])
+        if not target:
+            raise ValueError("Нет полного дневного плана группы")
+        result[0].update(target[0])
     return result
 
 
 @mcp.tool()
-def offer_weeks(g:int, channel:Literal["CL","ECOM"]) -> list[dict]:
+def offer_weeks(g:int, channel:Channel) -> list[dict]:
     """Full weekly offer ledger for synthetic P1. No top-N, plan or answer labels."""
     if not 1 <= g <= 30:
         raise ValueError("Ожидалась базовая группа")
@@ -191,15 +209,15 @@ def bim_catalog() -> dict[str,list[str]]:
 def bim_query(dimensions:list[str], measures:list[str], filters:dict[str,str]|None=None) -> list[dict]:
     """Срез за недели 01–07 и 08–14 июня 2026. Только имена из bim_catalog.
     Например, dimensions=["'Справочник товар'[ПЛАН код]"], measures=["Прибыль валовая факт API, руб"],
-    filters={"'Справочник кабинеты'[Маркетплейс]":"WB"}. Канал: CL и ECOM всегда раздельно.
-    Планы суммируются по дням отдельно по маркетплейсам. Нет плана кабинета или схемы работы.
+    filters={"'Справочник кабинеты'[Маркетплейс]":"WB"}. Канал: CL и ЕКОМ всегда раздельно.
+    Дневные планы по схемам работы и ПЛАН кодам. Для разбивки добавь срез «Схема работы». Нет плана кабинета.
     Проценты — доли. Лимит 500 строк."""
     return query(rows,dimensions,measures,filters)
 
 
 @mcp.tool()
 def bim_scan(complex_cases:bool=False) -> list[dict]:
-    """Сигналы по Канал × Маркетплейс × ПЛАН код. Периоды 0/1: 01–07 и 08–14 июня 2026."""
+    """Сигналы по Канал × Маркетплейс × Схема работы × ПЛАН код. Периоды 0/1: 01–07 и 08–14 июня 2026."""
     return [named_row(r,complex_cases) for r in scan(complex_cases)]
 
 

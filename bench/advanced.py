@@ -14,21 +14,25 @@ DAILY = {
 
 def build(db, rng):
     db.execute("""CREATE TABLE experiments(
-        g INT,d DATE,sku INT,market VARCHAR,scheme VARCHAR,units INT,price INT,
+        g INT,d DATE,sku INT,channel VARCHAR,market VARCHAR,scheme VARCHAR,units INT,price INT,
         unit_cost INT,refunds INT,original_sale DATE,stock INT,ad_spend INT,
         promo BOOLEAN,rating DOUBLE,shows INT,clicks INT,carts INT,orders INT,
         PRIMARY KEY(g,d,sku,market,scheme))""")
     records, answers = [], {}
     for cause,g in zip(DAILY,rng.sample(range(31,41),10)):
+        channel = "ЕКОМ" if g%2 or cause=="fbo_gap" else "CL"
+        primary_market = "OZON" if cause=="fbo_gap" else "WB"
+        primary_scheme = "FBO" if channel=="ЕКОМ" else "DBS"
         answers[str(g)] = dict(cause=cause,delta=7*DAILY[cause],
+                               market=primary_market,scheme=primary_scheme,
                                problem=cause not in ("market_shift","cannibalization"))
         for day in range(14):
             d = date(2026,6,1)+timedelta(days=day)
             for other in (False,True):
-                sku,market,scheme = g*10,"WB","FBO"
+                sku,market,scheme = g*10,primary_market,primary_scheme
                 if other:
                     if cause=="market_shift":
-                        market = "Ozon"
+                        market = "OZON"
                     elif cause=="fbo_gap":
                         scheme = "FBS"
                     else:
@@ -59,9 +63,9 @@ def build(db, rng):
                         elif cause=="multiple":
                             q,p,c = 7,950,800
                     orders = q+q//5
-                records.append((g,d,sku,market,scheme,q,p,c,refunds,origin,stock,ads,
-                                promo,rating,1000,clicks,carts,orders))
-    db.executemany("INSERT INTO experiments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",records)
+                records.append((g,d,sku,channel,market,scheme,q,p,c,refunds,origin,stock,ads,
+                               promo,rating,1000,clicks,carts,orders))
+    db.executemany("INSERT INTO experiments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",records)
     db.execute("""CREATE VIEW experiment_days AS
         SELECT e.*, (e.d>=DATE '2026-06-08')::INT week_id,
                e.units*e.price-e.refunds*coalesce(s.price,0) revenue,
@@ -78,14 +82,15 @@ def scan(rows):
         SELECT g,sku,market,scheme,sum(if(week_id=1,gp,-gp)) change_gp
         FROM experiment_days GROUP BY ALL
     ), signals AS (SELECT g,min(change_gp) worst_offer_delta FROM moves GROUP BY g)
-        SELECT g,if(g%2=0,'CL','ECOM') AS channel,min(worst_offer_delta) worst_offer_delta,
+        SELECT g,channel,min(worst_offer_delta) worst_offer_delta,
         string_agg(distinct market,'+' ORDER BY market) market,
+        string_agg(distinct scheme,'+' ORDER BY scheme) scheme,
         g category,count(distinct d) FILTER(week_id=1) day_count,
         sum(gp) FILTER(week_id=0) gp0,sum(gp) FILTER(week_id=1) gp1,
         sum(ad_spend) FILTER(week_id=0) ads0,sum(ad_spend) FILTER(week_id=1) ads1,
         sum(stock_value) FILTER(d='2026-06-07') capital0,
         sum(stock_value) FILTER(d='2026-06-14') capital1
-        FROM experiment_days JOIN signals USING(g) GROUP BY g ORDER BY g""")
+        FROM experiment_days JOIN signals USING(g) GROUP BY g,channel ORDER BY g""")
 
 
 OFFER_FIELDS = {
@@ -157,7 +162,8 @@ async def check(groups,call,private):
             cause = "market_shift" if len({x["market"] for x,_ in pairs})>1 else "cannibalization"
         else:
             cause = "unknown"
-        predictions[str(g)] = dict(cause=cause,delta=delta,problem=cause not in ("market_shift","cannibalization"))
+        predictions[str(g)] = dict(cause=cause,delta=delta,market=b["market"],scheme=b["scheme"],
+                                   problem=cause not in ("market_shift","cannibalization"))
     key = json.loads((private/"answers.json").read_text())
     expected = key["advanced"]
     errors = sorted(g for g in predictions.keys()|expected.keys() if predictions.get(g)!=expected.get(g))

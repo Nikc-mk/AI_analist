@@ -60,6 +60,9 @@ async def development(seed):
             case["gp"] = f["gp"]
             if g <= 30:
                 raw = await call("offer_weeks",g=g,channel=ch)
+                signal, = [r for r in events[c["refs"][0]]["rows"] if r["g"]==g]
+                if not raw or any(any(r[k]!=signal[k] for k in ("channel","market","scheme")) for r in raw):
+                    raise ValueError("Предложения не соответствуют срезу дневного плана")
                 prior, = await call("detail",g=g,view="year")
                 if prior["days0"]==prior["days1"]==7:
                     case["year"] = [prior["gp0"],prior["gp1"]]
@@ -68,7 +71,17 @@ async def development(seed):
                 if (len(finance)!=2 or any(x["days_loaded"]!=7 or x["week_id"]!=w or
                         any(x[name] is None for name in amounts) for w,x in enumerate(finance))):
                     raise ValueError("Нет полных недель плана")
+                daily = await call("detail",g=g,view="daily")
+                if ([r["day_id"] for r in daily]!=[f"2026-06-{i:02}" for i in range(1,15)]
+                        or any(r[k]!=signal[k] for r in daily for k in ("channel","market","scheme","category"))):
+                    raise ValueError("Даты или срез дневного плана не совпадают с контрольным запросом")
+                for w,week in enumerate(finance):
+                    days = daily[w*7:w*7+7]
+                    for field,name in zip(("plan_gp","plan_revenue"),amounts):
+                        if any(r[field] is None for r in days) or sum(r[field] for r in days)!=week[name]:
+                            raise ValueError("Дневной план не совпадает с неделей")
                 case["plan"] = [sum(x[name] for x in finance) for name in amounts]
+                case["plan_by_scheme"] = {signal["scheme"]:case["plan"]}
                 if case["plan"] != [summary[0]["plan_gp_mtd"],summary[0]["plan_revenue_mtd"]]:
                     raise ValueError("Планы не совпадают с контрольным итогом")
             else:

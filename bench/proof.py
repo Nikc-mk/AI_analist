@@ -9,6 +9,7 @@ RULES = {
     "incomplete": ("Недели несопоставимы", "base.days"),
     "limited": ("Снижение ВП в сокращённой выгрузке, причина неизвестна", "base.gp<"),
     "plan": ("ВП с начала месяца ниже суммы дневных планов", "plan.gp<"),
+    "scheme_plan": ("Общий план ВП выполнен, есть отставание по отдельной схеме работы", "plan.gp>="),
     "seasonal": ("Снижение повторяет прошлый год; проверить сезонность", "base.gp< year.gp<"),
     "transfer": ("Встречный рост по другому кабинету того же товара", "cab.cab_gp> cab.same_sku_gp= drivers.focus_gp<"),
     "market_shift": ("Встречный рост на другой площадке по тому же товару", "cab.market_gp> cab.same_sku_gp= drivers.focus_gp<"),
@@ -49,7 +50,7 @@ ACTIONS = {
     "data": ("Владелец данных","Сверить журнал загрузки и недостающие срезы; повторить сравнение после подтверждения полноты."),
 }
 DEFAULT = {
-    "plan":"plan", "hidden":"offset","normal":"monitor","seasonal":"monitor",
+    "plan":"plan", "scheme_plan":"plan", "hidden":"offset","normal":"monitor","seasonal":"monitor",
     "incomplete":"data","limited":"data","returns":"refunds","late_returns":"refunds",
     "rating_drop":"reviews","conversion":"traffic","volume":"traffic","overstock":"stock",
     "stockout":"supply","fbo_gap":"supply","ad_drag":"ads","cost":"cost",
@@ -81,10 +82,17 @@ def requirements(cause):
     return [(s.rstrip("<=>"),s[len(s.rstrip("<=>")):]) for s in RULES[cause][1].split()]
 
 
+def scheme_gaps(facts):
+    return {k for k,(plan,actual) in facts.items()
+            if k.startswith("plan.") and k.endswith("_gp") and actual<plan}
+
+
 def baseline(ref,cause,views):
     facts = pairs(views)
     claims = {k:direction(facts[k]) for k,_ in requirements(cause)}
-    status = "block" if cause=="incomplete" else "fact" if cause in ("limited","plan") else "accept"
+    if cause=="scheme_plan":
+        claims.update({k:direction(facts[k]) for k in sorted(scheme_gaps(facts))})
+    status = "block" if cause=="incomplete" else "fact" if cause in ("limited","plan","scheme_plan") else "accept"
     return dict(id=ref,cause=cause,problem=cause not in NEUTRAL,status=status,
                 claims=claims,action=DEFAULT[cause])
 
@@ -150,6 +158,11 @@ def check(ref,views,answer):
         errors.append("Нет подтверждения нулевого остатка")
     if cause=="conversion" and facts.get("funnel.shows",[0])[0]<=0:
         errors.append("Нет показов для конверсии")
+    gaps = scheme_gaps(facts)
+    if cause=="scheme_plan" and not gaps.intersection(answer["claims"]):
+        errors.append("Нет ссылки на недобор ВП по схеме работы")
+    if gaps and not answer["problem"]:
+        errors.append("Пропущен разрыв плана ВП по схеме работы")
     if not answer["problem"] and cause!="seasonal" and "plan.gp" in facts:
         plan,actual = facts["plan.gp"]
         if actual < plan:

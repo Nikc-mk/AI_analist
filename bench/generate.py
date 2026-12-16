@@ -7,6 +7,7 @@ import sys
 
 import duckdb
 import advanced
+from bim_names import MATRIX
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "private"
@@ -14,6 +15,23 @@ DB = DATA / "shop.duckdb"
 KEY = DATA / "answers.json"
 CASES = ["negative", "cost", "stockout", "conversion", "mix", "transfer",
          "returns", "plan", "seasonal", "incomplete", "normal"]
+
+
+def segments():
+    # Each scheme has its own cabinets. The 30 exam IDs retain their category and market.
+    groups = []
+    for index,market in enumerate(("WB","OZON","YD")):
+        for category in range(1,11):
+            channel = "ЕКОМ" if category%2 else "CL"
+            choices = MATRIX[channel,market]
+            i = ((category-1)//2)%len(choices)
+            first = 1+20*index+10*(category%2)+3*i
+            groups.append((10*index+category,category,channel,market,choices[i],first,3,1))
+    # WB/P4 controls: same code on two schemes, plus a channel outside the analysis.
+    groups.extend([(41,4,"ЕКОМ","WB","FBO",11,3,2),
+                   (42,4,"OTHER","WB","DBS",71,3,3),
+                   (43,4,"ЕКОМ","WB","FBP",14,3,1)])
+    return groups
 
 
 def build(seed):
@@ -31,27 +49,21 @@ def build(seed):
                (1+(i-1)%30)::INT brand, (1+(i-1)%5)::INT manager,
                (1+(i-1)%100)::INT pos
         FROM range(1,1001) t(i);
-        -- g represents a unique plan scope, shared by every cabinet and scheme in it.
+        -- g represents one plan scope, shared by every cabinet in it.
         CREATE TABLE segments(
             g INT PRIMARY KEY, category INT NOT NULL, channel VARCHAR NOT NULL, market VARCHAR NOT NULL,
-            first_cab INT, cab_count INT, scale INT, UNIQUE(channel,market,category));
-        INSERT INTO segments
-        SELECT g::INT g, (1+(g-1)%10)::INT category,IF(g%2=0,'CL','ECOM') AS channel,
-               ['WB','Ozon','Яндекс Маркет'][1+(g-1)//10] market,
-               (1+(g-1)//10*3+10*(g%2))::INT first_cab,
-               IF(g<=20,3,4)::INT cab_count,1 AS scale FROM range(1,31) t(g);
-        -- Extra WB/P4 controls for the working API only. No exam IDs or shared cabinets.
-        INSERT INTO segments VALUES (41,4,'ECOM','WB',11,3,2),(42,4,'OTHER','WB',21,3,3);
+            scheme VARCHAR NOT NULL, first_cab INT, cab_count INT, scale INT, UNIQUE(channel,market,scheme,category));
         CREATE TABLE calendar AS
         SELECT d::DATE d, (DATE '2026-06-14'-d::DATE)::INT age
         FROM generate_series(DATE '2024-06-15',DATE '2026-06-14',INTERVAL 1 DAY) t(d)
         """)
+        c.executemany("INSERT INTO segments VALUES (?,?,?,?,?,?,?,?)",segments())
         # Per SKU, two offers for the first item of each category; separate stock pools.
         n, cost, oos, conv, mix, move, ret, plan, season, late, normal = targets.values()
         c.execute(f"""
         CREATE TABLE sales AS
         WITH grid AS (
-          SELECT d,age,g,sku,pos,extra,
+          SELECT d,age,g,sku,pos,extra,scheme,
             (first_cab+(pos-1+extra)%cab_count)::INT cab,
             (pos=1 AND extra=0) focal,
             (age<7) cur,
@@ -78,7 +90,7 @@ def build(seed):
               +IF(cur AND g=41 AND focal,10,0))::INT unit_cost
           FROM grid
         )
-        SELECT d,g,sku,cab,IF(cab%2=0,'FBS','FBO') fulfillment,
+        SELECT d,g,sku,cab,scheme fulfillment,
           (cab*10+sku%3)::INT warehouse,units,refunds,price,unit_cost,
           ((units-refunds)*price)::INT revenue, ((units-refunds)*unit_cost)::INT cogs,
           IF(cur AND g={oos} AND pos=1,0,base*10)::INT stock,

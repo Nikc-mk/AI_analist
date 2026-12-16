@@ -13,11 +13,12 @@ from server import Analytics, HERE
 
 ROOT = HERE.parent
 ROLES = ("manager","analyst","critic")
-DELTAS = {"CL":-162260,"ECOM":-680}
-CASE = """Кейс check-A02-{channel}, учебный TEST, Analytics MCP. Только канал {channel}, WB, ПЛАН код P4, последний закрытый
+DELTAS = {"CL":-162260,"ЕКОМ":-680}
+SCHEMES = {"CL":"DBS","ЕКОМ":"FBO"}
+CASE = """Кейс check-A02-{channel}, учебный TEST, Analytics MCP. Только канал {channel}, WB, схема {scheme}, ПЛАН код P4, последний закрытый
 день 2026-06-14. Сравни ВП за последние 7 дней с предыдущими 7, проверь вклад оборота
 и себестоимости. Проведи проверку через analyst, затем critic. Обоим поручай независимый
-контрольный запрос weekly по всей указанной категории этого канала. Подготовь черновик с каналом в теме,
+контрольный запрос weekly по всем кабинетам этого среза с явным scheme={scheme}. Подготовь черновик с каналом и схемой в теме,
 маркировкой TEST / DuckDB и строкой «ΔВП: <целое число со знаком> ₽». После письма
 укажи вердикт критика. Если проверка не пройдена, письмо не составляй."""
 
@@ -63,7 +64,7 @@ def fingerprint(model):
     profiles = {a["id"]:a for a in json.loads(opencode("debug","agents")) if a["id"] in ROLES}
     if set(profiles)!=set(ROLES) or [t.name for t in tools]!=["investigate"]:
         raise ValueError("Неверный комплект рабочих профилей или MCP-инструментов")
-    paths = [ROOT/"AGENTS.md", ROOT/".opencode/CONNECTORS.md", HERE/"server.py", HERE/"p1.py",
+    paths = [ROOT/"AGENTS.md", ROOT/".opencode/CONNECTORS.md", HERE/"server.py", HERE/"p1.py", HERE/"scope.py",
              HERE/"requirements.txt", HERE/"acceptance.py", ROOT/"knowledge/rules.md",
              ROOT/"knowledge/cube_map.md"]
     paths.extend(ROOT/f".opencode/agents/{role}.md" for role in ROLES)
@@ -115,8 +116,11 @@ def check_calls(parts, role, channel):
             raise ValueError(f"{role}: неверный источник")
         if result["filters"].get("channel")!=channel or state["input"].get("channel")!=channel:
             raise ValueError(f"{role}: неверный канал")
+        if any(f.get("scheme")!=SCHEMES[channel] for f in (state["input"],result["filters"])):
+            raise ValueError(f"{role}: неверная схема работы")
         if (result["mode"]=="weekly" and result["from"]=="2026-06-01" and result["to"]=="2026-06-14"
-                and result["filters"]==dict(market="WB",channel=channel,category="P4",brand="",item="",cabinet="")):
+                and result["filters"]==dict(market="WB",channel=channel,scheme=SCHEMES[channel],
+                                            category="P4",brand="",item="",cabinet="")):
             if (result["rows"]!=14 or result["gp_check"]!="ok" or
                     result["totals"]["delta"]["gp"]!=DELTAS[channel]):
                 raise ValueError(f"{role}: контрольная сумма не совпала, проверьте seed 42")
@@ -162,15 +166,16 @@ def verify_chain(manager,model,channel):
             re.findall(r"\b(?:ACCEPT|FACT_ONLY|REVISE|BLOCK)\b",letter)!=accepted):
         raise ValueError("Критик не подтвердил черновик")
     amounts = re.findall(r"ΔВП:\s*[-−]\s*([\d\s]+)\s*₽",letter.replace("*",""))
-    if (not all(token in letter for token in ("TEST","DuckDB","WB","P4","check-A02-"+channel))
-            or set(re.findall(r"\b(?:CL|ECOM)\b",letter))!={channel}
+    if (not all(token in letter for token in ("TEST","DuckDB","WB","P4",SCHEMES[channel],"check-A02-"+channel))
+            or set(re.findall(r"\b(?:CL|ЕКОМ|ECOM)\b",letter))!={channel}
             or ["".join(n.split()) for n in amounts]!=[str(-DELTAS[channel])]):
         raise ValueError("В письме не подтверждены источник, канал, объект, ID или ΔВП")
     return letter
 
 
 def run_chain(model,channel):
-    output = opencode("run","--format","json","--agent","manager","--model",model,CASE.format(channel=channel))
+    output = opencode("run","--format","json","--agent","manager","--model",model,
+                      CASE.format(channel=channel,scheme=SCHEMES[channel]))
     events = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
     if not events or any(e["type"]=="error" for e in events):
         raise ValueError("Ошибка прогона manager")

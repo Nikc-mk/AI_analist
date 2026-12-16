@@ -125,7 +125,7 @@ def verify(ref, expected, gold, calls, aliases=()):
             return "wrong_period"
         if gold["cause"]=="fbo_gap" and expected==gold["counter"]:
             return "ok" if data[i]["scheme"]=="FBS" else "wrong_scope"
-        if data[i]["sku"]!=gold["sku"] or data[i]["market"]!="WB" or data[i]["scheme"]!="FBO":
+        if any(data[i][k]!=gold[k] for k in ("sku","market","scheme")):
             return "wrong_scope"
     return "ok"
 

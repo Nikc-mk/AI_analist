@@ -55,12 +55,12 @@ class HybridTests(unittest.IsolatedAsyncioTestCase):
             letter([self.case],[self.task])
 
     def test_separate_letters(self):
-        other = self.case|dict(id="H02",channel="ECOM",critic=self.answer|dict(id="H02"))
+        other = self.case|dict(id="H02",channel="ЕКОМ",critic=self.answer|dict(id="H02"))
         decisions = [self.task,self.task|dict(id="H02")]
         cl,ecom = letter([self.case,other],decisions).split("\n---\n")
         self.assertIn("Тема: CL",cl)
         self.assertNotIn("H02",cl)
-        self.assertIn("Тема: ECOM",ecom)
+        self.assertIn("Тема: ЕКОМ",ecom)
         self.assertNotIn("H01",ecom)
         for channel in (None,"OTHER"):
             with self.assertRaises(ValueError):

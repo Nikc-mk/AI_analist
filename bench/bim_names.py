@@ -1,8 +1,15 @@
 """BIM-facing names. Short keys belong only to the simulator and historical exams."""
+from pathlib import Path
+import sys
+
 if __package__:
     from .measures import GROUPS, PLAN
 else:
     from measures import GROUPS, PLAN
+    if not (Path(__file__).parent/"analytics").is_dir():
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+
+from analytics.scope import CHANNELS, COMBINATIONS, MATRIX, Channel
 
 
 MEASURES = set(PLAN).union(*GROUPS.values())
@@ -79,15 +86,18 @@ DIMENSIONS = {
         ("w","warehouse"),
     ) for key in keys.split()
 }
-PLAN_SCOPE = {field(key) for key in "market channel category plan_name plan_full".split()}
+PLAN_SCOPE = {field(key) for key in "market channel scheme category plan_name plan_full".split()}
 
 
 def query(rows,dimensions,measures,filters=None):
     """Weekly slice by exact BIM identifiers. Keep plan and sales at their own grains."""
     filters = filters or {}
     channel = field("channel")
-    if channel in filters and filters[channel] not in ("CL","ECOM"):
-        raise ValueError("Разрешены только CL и ECOM по отдельности")
+    axes = (channel,field("market"),field("scheme"))
+    allowed = [triple for triple in COMBINATIONS if all(
+        k not in filters or filters[k]==v for k,v in zip(axes,triple))]
+    if not allowed:
+        raise ValueError("Недопустимое сочетание канала, маркетплейса и схемы работы")
     if channel not in dimensions:
         dimensions = [channel,*dimensions]
     if not measures or not set(measures)<=MEASURES or len(set(measures))!=len(measures):
@@ -100,7 +110,7 @@ def query(rows,dimensions,measures,filters=None):
     if not scope<=DIMENSIONS.keys() or len(set(dimensions))!=len(dimensions) or field("week_start") in scope:
         raise ValueError("Укажи уникальные срезы из bim_catalog")
     if with_plan and scope-PLAN_SCOPE:
-        raise ValueError("Дневной план задан по каналу, маркетплейсу и ПЛАН коду. "
+        raise ValueError("Дневной план задан по каналу, маркетплейсу, схеме работы и ПЛАН коду. "
                          "У выбранного среза нет отдельного плана и процента выполнения.")
     # Keep the offer_day columns unambiguous in the aggregate expressions.
     expressions = {k:v for group in GROUPS.values() for k,v in group.items()}
@@ -112,14 +122,17 @@ def query(rows,dimensions,measures,filters=None):
     columns = [f'{expressions[k]} AS "{k}"' for k in sorted(needed)]
     dims = [f'{DIMENSIONS[k]} AS "{k}"' for k in dimensions]
     dim_names = [f'"{k}"' for k in dimensions]
-    where = f" AND {DIMENSIONS[channel]} IN ('CL','ECOM')"
-    where += "".join(f" AND {DIMENSIONS[k]}=?" for k in filters)
+    triplets = ",".join("(?,?,?)" for _ in allowed)
+    where = f" AND ({','.join(DIMENSIONS[k] for k in axes)}) IN (VALUES {triplets})"
+    where += "".join(f" AND {DIMENSIONS[k]}=?" for k in filters if k not in axes)
     join = """JOIN "Справочник товар" t ON t.dim_key=o.item
               JOIN "Справочник кабинеты" a ON a.dim_key=o.acc"""
     if field("warehouse") in scope:
         join += ' JOIN "Справочник склад МП" w ON w.dim_key=o.wh'
     week = field("week_start")
     keys = [f'"{week}"',*dim_names]
+    if with_plan:
+        columns.append("count(DISTINCT o.g) AS scopes")
     sql = f"""WITH coverage AS (
         SELECT g,(age<7) current_week,count(distinct d) covered
         FROM facts WHERE age BETWEEN 0 AND 13 GROUP BY ALL
@@ -128,31 +141,45 @@ def query(rows,dimensions,measures,filters=None):
         FROM offer_day o JOIN coverage c ON c.g=o.g AND c.current_week=(o.age<7)
         {join} WHERE age BETWEEN 0 AND 13 {where} GROUP BY ALL
     )"""
-    args = list(filters.values())
+    args = [v for triple in allowed for v in triple]+[v for k,v in filters.items() if k not in axes]
     source = "totals"
     if with_plan:
         sql += f""", targets AS (
             SELECT date_trunc('week',p.report_date)::DATE AS "{week}",
                    {''.join(s+',' for s in dims)}
-                   sum(p.sales_amount) plan_rev,sum(p.gross_profit) plan_gp
+                   sum(p.sales_amount) plan_rev,sum(p.gross_profit) plan_gp,
+                   count(*) AS plan_rows,
+                   count(DISTINCT (p.report_date,p.plan_code,p.source_base_marketplace_name_sales_model_key))
+                       FILTER(p.sales_amount IS NOT NULL AND p.gross_profit IS NOT NULL) AS plan_days
             FROM "План продажи МП" p
             JOIN "Справочник товар" t ON t.dim_key=p.plan_code
             JOIN "Справочник кабинеты" a ON a.dim_key=p.source_base_marketplace_name_sales_model_key
             WHERE p.report_date BETWEEN DATE '2026-06-01' AND DATE '2026-06-14' {where}
             GROUP BY ALL)"""
-        args += list(filters.values())
+        args = args*2
         source += f" LEFT JOIN targets USING ({','.join(keys)})"
-    outputs = [f'{PLAN[k]} AS "{k}"' if k in PLAN else f'"{k}"' for k in measures]
+    outputs = []
+    for k in measures:
+        expr = PLAN.get(k,f'"{k}"')
+        if k in PLAN and k.endswith("%"):
+            expr = f"IF(loaded=7,{expr},NULL)"
+        outputs.append(f'{expr} AS "{k}"')
+    if with_plan:
+        outputs.append("coalesce(plan_days=7*scopes AND plan_days=plan_rows,false) AS complete_plan")
     result = rows(sql+f""" SELECT {','.join(keys+outputs)}, loaded AS "стенд: загружено дней"
                             FROM {source} ORDER BY {','.join(keys)} LIMIT 501""",args)
     if len(result)>500:
         raise ValueError("Более 500 строк: сузь фильтр")
+    if with_plan and not all(r.pop("complete_plan") for r in result):
+        raise ValueError("Неполный дневной план или повтор на уровне схемы работы и ПЛАН кода")
     return result
 
 
-def label(market,category,advanced=False,channel=None):
+def label(market,category,advanced=False,channel=None,scheme=None):
     scope = f"стенд: портфель {category}" if advanced else f"{field('category')} = P{category}"
     prefix = f"{field('channel')} = {channel} · " if channel else ""
+    if scheme:
+        scope = f"{field('scheme')} = {scheme} · {scope}"
     return prefix+f"{field('market')} = {market} · {scope}"
 
 

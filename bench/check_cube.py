@@ -4,7 +4,7 @@ from pathlib import Path
 
 import duckdb
 from measures import GROUPS, PLAN
-from bim_names import DIMENSIONS, FIELDS, METRICS, field
+from bim_names import COMBINATIONS, DIMENSIONS, FIELDS, METRICS, field
 
 ROOT = Path(__file__).resolve().parent
 
@@ -48,6 +48,13 @@ def check(db, model):
 
 
 def reconcile(db):
+    observed = set(db.execute("""SELECT DISTINCT channel,market,scheme
+        FROM segments WHERE channel!='OTHER'""").fetchall())
+    if observed!=set(COMBINATIONS) or db.execute("""SELECT count(*) FROM sales JOIN segments USING(g)
+            WHERE fulfillment IS DISTINCT FROM scheme""").fetchone()[0]:
+        raise ValueError("Схемы продаж и планов не соответствуют матрице")
+    if not set(db.execute("SELECT DISTINCT channel,market,scheme FROM experiments").fetchall())<=observed:
+        raise ValueError("Недопустимое сочетание в сложном портфеле")
     # Full history, including signed returns. Never join two facts before aggregation.
     mismatch = db.execute("""
         WITH ledger AS (
@@ -68,22 +75,22 @@ def reconcile(db):
     # Check the public BIM joins too: a plan member must not fan out to individual cabinets.
     mismatch = db.execute("""
         WITH expected AS (
-            SELECT d,channel,market,'P'||category AS code FROM calendar CROSS JOIN segments
+            SELECT d,channel,market,scheme,'P'||category AS code FROM calendar CROSS JOIN segments
         ), actual AS (
             SELECT p.report_date AS d,a."Канал" AS channel,a."Маркетплейс" AS market,
-                   t."ПЛАН код" AS code, count(*) AS n,
+                   a."Схема работы" AS scheme,t."ПЛАН код" AS code, count(*) AS n,
                    count(p.sales_amount) AS rev, count(p.gross_profit) AS gp,
-                   count(a."Кабинет")+count(a."Схема работы")+count(t."Товар_Но") AS details
+                   count(a."Кабинет")+count(t."Товар_Но") AS details
             FROM "План продажи МП" p
             LEFT JOIN "Справочник кабинеты" a ON a.dim_key=p.source_base_marketplace_name_sales_model_key
             LEFT JOIN "Справочник товар" t ON t.dim_key=p.plan_code
             GROUP BY ALL
         )
-        SELECT count(*) FROM expected e FULL JOIN actual a USING(d,channel,market,code)
+        SELECT count(*) FROM expected e FULL JOIN actual a USING(d,channel,market,scheme,code)
         WHERE e.d IS NULL OR a.n IS DISTINCT FROM 1 OR a.rev!=1 OR a.gp!=1 OR a.details!=0
     """).fetchone()[0]
     if mismatch:
-        raise ValueError(f"Нарушена детализация плана: канал × маркетплейс × ПЛАН код × дата: {mismatch}")
+        raise ValueError(f"Нарушена детализация плана: канал × маркетплейс × схема работы × ПЛАН код × дата: {mismatch}")
     print("Сверены продажи, возвраты, воронка и дневные планы за всю историю.")
 
 

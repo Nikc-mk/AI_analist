@@ -17,6 +17,9 @@ import run
 def build(root,seed):
     for name in ("generate.py","advanced.py","server.py","cube.sql","measures.py","bim_names.py"):
         shutil.copy(run.ROOT/name,root)
+    (root/"analytics").mkdir()
+    for name in ("__init__.py","scope.py"):
+        shutil.copy(run.ROOT.parent/"analytics"/name,root/"analytics")
     subprocess.run([sys.executable,"generate.py",str(seed)],cwd=root,check=True)
     # Change monetary magnitudes per portfolio, keeping both periods and the plan comparable.
     rng = random.Random(seed+1000)

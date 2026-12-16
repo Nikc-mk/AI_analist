@@ -38,7 +38,31 @@ class Finance(unittest.TestCase):
                 for i,(clicks,carts) in enumerate([([50,20],[30,10]),([50,50],[30,10]),([50,50],[30,30])])]
         self.assertEqual(set(p1.breakdown(rows)),{"clicks","carts","orders"})
         with self.assertRaisesRegex(ValueError,"канал"):
-            p1.financial("CL",[1,0],[dict(channel="ECOM")])
+            p1.financial("CL",[1,0],[dict(channel="ЕКОМ")])
+
+    def test_scheme_shortfall_survives_marketplace_overperformance(self):
+        rows = [dict(key=s,channel="ЕКОМ",market="WB",scheme=s,sku=i,units=[1,1],refunds=[0,0],
+                     price=[200,200],unit_cost=[100,100],rev=[200,200],cost=[100,100],gp=[100,100])
+                for i,s in enumerate(("FBO","FBP"))]
+        case = dict(id="ЕКОМ-test",label="WB P4",channel="ЕКОМ",days=[7,7],rows=rows,gp=[200,200],
+                    plan=[390,800],plan_by_scheme={"FBO":[230,400],"FBP":[160,400]})
+        c, = compare.prepare([case])
+        self.assertEqual(c["detail"]["plan"]["gp"]["gap"],-10)
+        self.assertEqual(c["detail"]["scheme_shortfalls"],{"FBO":30})
+        self.assertEqual(c["detail"]["flags"],["A04"])
+        self.assertEqual(c["priority"],["gap_mtd:FBO",30])
+        self.assertEqual(c["python"]["cause"],"scheme_plan")
+        self.assertEqual(c["python"]["claims"]["plan.FBO_gp"],"снижение")
+        denial = proof.baseline(c["id"],"normal",c["views"])
+        self.assertTrue(proof.check(c["id"],c["views"],denial))
+        bad = c["python"]|dict(claims={"plan.gp":"рост","plan.FBP_gp":"рост"})
+        self.assertTrue(proof.check(c["id"],c["views"],bad))
+        answer = compare.solution([c],"P1",{})[c["id"]]
+        self.assertIn("FBO: план 230 ₽, факт 200 ₽",compare.report_card(c,answer))
+        self.assertIn("FBO 30 ₽",compare.plan_alert(c))
+        for update in ({"plan":[400,800]},{"plan_by_scheme":{"FBO":[390,800]}},{"plan_by_scheme":None}):
+            with self.assertRaises(ValueError):
+                compare.prepare([case|update])
 
     def test_selected_offer_must_match_source_even_if_total_is_right(self):
         rows = [dict(channel="CL",sku=k,key=k,gp=[100,v],rev=[200,100+v],cost=[100,100])
@@ -67,7 +91,7 @@ class Evidence(unittest.TestCase):
             bad = a | {"claims":a["claims"] | {ref:text}}
             with self.assertRaises(ValueError):
                 proof.statements("CL-1",v,bad)
-        self.assertTrue(proof.check("ECOM-1",v,a))
+        self.assertTrue(proof.check("ЕКОМ-1",v,a))
         self.assertTrue(proof.check("CL-1",v,a | {"finding":"продажи выросли"}))
 
     def test_mask_and_plan_guard(self):

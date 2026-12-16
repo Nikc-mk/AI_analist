@@ -60,6 +60,8 @@ def calculate(gp,days,cohorts=None):
 
 async def initial(call,r,events):
     g = r["g"]
+    if g<=30 and (r.get("channel"),r.get("market"),r.get("scheme")) not in bim_names.COMBINATIONS:
+        raise ValueError("Срез не соответствует матрице канала, площадки и схемы работы")
     summary = await call("detail",g=g,view="summary")
     refs = [len(events)-1]
     gp = [r["gp0"],r["gp1"]]
@@ -78,9 +80,13 @@ async def initial(call,r,events):
         if sku:
             choices += ["inventory","funnel","terms"]
         hints = {k:r[k] for k in ("worst_offer_delta","worst_offer_gp","gap_mtd","revenue_change")}
-        label = bim_names.label(r["market"],r["category"],channel=r.get("channel"))
+        label = bim_names.label(r["market"],r["category"],channel=r["channel"],scheme=r["scheme"])
     else:
         pairs = list(zip(summary[::2],summary[1::2],strict=True))
+        if any((r.get("channel"),o["market"],o["scheme"]) not in bim_names.COMBINATIONS for o in summary):
+            raise ValueError("Предложение вне матрицы канала, площадки и схемы работы")
+        if any(r[k]!="+".join(sorted({o[k] for o in summary})) for k in ("market","scheme")):
+            raise ValueError("Площадки или схемы работы не совпадают с контрольным срезом")
         if not pairs or any((a["week_id"],b["week_id"])!=(0,1) or
                 any(a[k]!=b[k] for k in ("sku","market","scheme")) for a,b in pairs):
             raise ValueError("Несопоставимые предложения")
@@ -92,7 +98,7 @@ async def initial(call,r,events):
         sku = 0
         choices = ["offers","inventory","funnel","ads","returns","rating"]
         hints = {k:r[k] for k in ("worst_offer_delta","capital0","capital1","ads0","ads1")}
-        label = bim_names.label(r["market"],g,True,r.get("channel"))
+        label = bim_names.label(r["market"],g,True,r["channel"],r["scheme"])
     if actual!=gp:
         raise ValueError("Оборот минус себестоимость не совпадает с итогом")
     valid = days==[7,7]
