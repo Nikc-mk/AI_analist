@@ -13,6 +13,11 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.server.fastmcp import FastMCP
 
+if __package__:
+    from . import p1
+else:
+    import p1
+
 HERE = Path(__file__).resolve().parent
 FIELDS = {"rev":"Оборот факт API, руб", "cost":"Себестоимость факт API, руб",
           "gp":"Прибыль валовая факт API, руб", "qty":"Оборот факт API, шт"}
@@ -46,17 +51,28 @@ def validate_filters(filters, plan):
             raise ValueError("Некорректный фильтр")
 
 
-def dax(start, end, filters, plan):
+DETAIL_KEYS = (*PLAN_KEYS,"item","cabinet")
+SIGNALS = {"shows":"Воронка показы","clicks":"Переходы в карточку","carts":"Добавили в корзину",
+           "orders":"Оборот созданный API, шт","stock":"ТМЗ свободный на конец периода, шт",
+           "transit":"ТМЗ транзит на конец периода, шт","ads":"Расходы по РК"}
+
+
+def dax(start, end, filters, plan, split=False, signals=False):
     """All identifiers are fixed; only typed dates and escaped string literals vary."""
     validate_filters(filters,plan)
     def day(d):
         return f"DATE({d.year},{d.month},{d.day})"
-    args = [DAY,*(DIMS[k] for k in daily_keys(filters,plan)),
+    if split and (plan or not filters.get("category")):
+        raise ValueError("Для детализации нужен факт одной категории")
+    keys = DETAIL_KEYS if split else daily_keys(filters,plan)
+    args = [DAY,*(DIMS[k] for k in keys),
             f"DATESBETWEEN({DAY},{day(start)},{day(end)})"]
     for k,v in filters.items():
         if v:
             args.append('TREATAS({"'+v.replace('"','""')+'"},'+DIMS[k]+')')
     fields = FIELDS | (PLAN if plan else {})
+    if split and signals:
+        fields.update(SIGNALS)
     args.extend(f'"{alias}", [{measure}]' for alias,measure in fields.items())
     return "EVALUATE SUMMARIZECOLUMNS(\n"+",\n".join(args)+f"\n) ORDER BY {DAY}"
 
@@ -181,7 +197,7 @@ def report(data,start,end,filters,plan,stats):
 class DuckDBAdapter:
     source = "DuckDB"
 
-    async def daily(self, start, end, filters, plan):
+    async def daily(self, start, end, filters, plan, split=False):
         import duckdb
 
         validate_filters(filters,plan)
@@ -200,14 +216,26 @@ class DuckDBAdapter:
         if detail:
             scope += " AND g IN (SELECT DISTINCT g FROM facts WHERE true"+predicates+")"
             args.extend(filters[k] for k in detail)
-        keys = daily_keys(filters,plan)
+        keys = DETAIL_KEYS if split else daily_keys(filters,plan)
         group = ",".join(keys)
+        dimensions_sql = group
+        fields = FIELDS | (PLAN if plan else {})
+        extra = ""
+        if split:
+            if plan or not filters["category"]:
+                raise ValueError("Детализация только по факту категории")
+            dimensions_sql = "channel,market,category,sku::VARCHAR AS item,'Кабинет '||cab AS cabinet"
+            fields.update(SIGNALS,refunds="стенд: возвраты")
+            extra = """,sum(impressions) AS shows,sum(visits) AS clicks,sum(baskets) AS carts,
+                        sum(created) AS orders,sum(stock) AS stock,sum(transit) AS transit,
+                        sum(ad_cost) AS ads,sum(refunds) AS refunds"""
         sql = f"""
             WITH scope AS ({scope}), actual AS (
-              SELECT d,{group},sum(revenue) AS rev,sum(cogs) AS cost,sum(gp) AS gp,sum(qty) AS qty
-              FROM facts JOIN scope USING(g)
+              SELECT d,{dimensions_sql},sum(revenue) AS rev,sum(cogs) AS cost,sum(gp) AS gp,sum(qty) AS qty
+                     {extra}
+              FROM {"offer_day" if split else "facts"} JOIN scope USING(g)
               WHERE d BETWEEN ? AND ? {predicates}
-              GROUP BY d,{group} HAVING count(DISTINCT g)=(SELECT count(*) FROM scope)
+              GROUP BY ALL HAVING count(DISTINCT g)=(SELECT count(*) FROM scope)
             )
             SELECT d::VARCHAR,{group},rev,cost,gp,qty"""
         args.extend([start,end,*(filters[k] for k in detail)])
@@ -221,10 +249,9 @@ class DuckDBAdapter:
             ) USING(d,{group})"""
             args.extend([start,end])
         else:
-            sql += " FROM actual"
+            sql += "".join(","+k for k in fields if k not in FIELDS)+" FROM actual"
         with duckdb.connect(str(path),read_only=True,config={"threads":3,"enable_external_access":False}) as db:
             rows = db.execute(sql+" ORDER BY d",args).fetchall()
-        fields = FIELDS | (PLAN if plan else {})
         return {"columns":[DAY,*(DIMS[k] for k in keys),*(f"[{k}]" for k in fields)],
                 "rows":rows,"row_count":len(rows),"truncated":False}, True
 
@@ -232,7 +259,7 @@ class DuckDBAdapter:
 class SSASAdapter:
     source = "SSAS"
 
-    async def daily(self, start, end, filters, plan):
+    async def daily(self, start, end, filters, plan, split=False):
         path = HERE/"ssas.local.json"
         if not path.is_file():
             raise ValueError("Нет данных: SSAS не настроен")
@@ -242,19 +269,68 @@ class SSASAdapter:
         allowed_plans = cfg.get("validated_plan_channels",[])
         if plan and (not isinstance(allowed_plans,list) or filters["channel"] not in allowed_plans):
             raise ValueError("Нет данных: план по выбранному каналу не подтверждён")
-        query = dax(start,end,filters,plan)
+        query = dax(start,end,filters,plan,split,cfg.get("signals_validated") is True)
+        limit = 20000 if split else 100
         env = {"SSAS_SERVER":cfg["server"],"SSAS_CATALOG":cfg["catalog"],
-               "SSAS_ROW_LIMIT":"100","SSAS_QUERY_TIMEOUT":"60","PYTHONUTF8":"1"}
+               "SSAS_ROW_LIMIT":str(limit),"SSAS_QUERY_TIMEOUT":"60","PYTHONUTF8":"1"}
         env["WSLENV"] = ":".join(k+"/w" for k in env)
         params = StdioServerParameters(command=cfg["python"],args=["-m","ssas_mcp.server"],env=env)
         try:
-            data = await asyncio.wait_for(fetch(params,query,100),timeout=90)
+            data = await asyncio.wait_for(fetch(params,query,limit),timeout=90)
         except Exception:
             raise ValueError("Нет данных: запрос SSAS не выполнен. Проверьте подключение и карту мер.") from None
         return data, cfg.get("returns_validated") is True
 
 
 ADAPTERS = {"TEST":DuckDBAdapter, "PROD":SSASAdapter}
+
+
+def matched_offers(payload, filters, frame):
+    """Reject partial/duplicate offers. Compare each day's four measures to control totals."""
+    names = [c.split("[")[-1].rstrip("]") for c in payload["columns"]]
+    dim = {k:DIMS[k].split("[")[-1].rstrip("]") for k in DETAIL_KEYS}
+    fixed = {"Дата",*dim.values(),*FIELDS}
+    extra = set(names)-fixed
+    if (payload.get("truncated") is not False or len(payload["rows"]) != payload.get("row_count")
+            or len(set(names)) != len(names) or not fixed.issubset(names)
+            or extra not in (set(),set(SIGNALS),set(SIGNALS)|{"refunds"})):
+        raise ValueError("Неполная или неожиданная детализация")
+    days = {d:i for i,d in enumerate(frame["day"])}
+    checks = [{k:0 for k in FIELDS} for _ in days]
+    offers = {}
+    seen = set()
+    for raw in payload["rows"]:
+        r = dict(zip(names,raw,strict=True))
+        if any(r[dim[k]] != filters[k] for k in PLAN_KEYS):
+            raise ValueError("Смена границ детализации")
+        day = days.get(date.fromisoformat(r["Дата"].split("T")[0]))
+        item,cab = r[dim["item"]],r[dim["cabinet"]]
+        if day is None or not item or not cab or (day,item,cab) in seen:
+            raise ValueError("Дубликат или пропуск в детализации")
+        seen.add((day,item,cab))
+        if any(type(r[k]) not in (int,float) or not math.isfinite(r[k]) for k in (*FIELDS,*extra)):
+            raise ValueError("BLANK в детализации")
+        if abs(r["rev"]-r["cost"]-r["gp"]) > .010001:
+            raise ValueError("ВП позиции не сходится")
+        entry = offers.setdefault((item,cab),dict(key=f"{item} / {cab}",sku=item,cab=cab,
+            channel=filters["channel"],**{k:[0,0] for k in FIELDS}))
+        for k in FIELDS:
+            entry[k][day//7] += r[k]
+            checks[day][k] += r[k]
+        for k in extra:
+            pair = entry.setdefault(k,[0,0])
+            if k in ("stock","transit"):
+                if day%7==6:
+                    pair[day//7] = r[k]
+            else:
+                pair[day//7] += r[k]
+        if "stock" in extra:
+            entry.setdefault("empty",[0,0])[day//7] += r["stock"]==0
+    if not offers or len(seen) != len(days)*len(offers):
+        raise ValueError("Нет ежедневных значений для части позиций; отсутствие строки не ноль")
+    if any(abs(row[k]-checks[i][k]) > .010001 for i,row in enumerate(frame.to_dicts()) for k in FIELDS):
+        raise ValueError("Детализация не совпадает с дневным контролем")
+    return [offers[key] for key in sorted(offers)]
 
 
 class Analytics(FastMCP):
@@ -272,25 +348,72 @@ class Analytics(FastMCP):
             raise ValueError("Неизвестный параметр analytics_investigate")
         return await super().call_tool(name, arguments)
 
+    async def read_checked(self, *args):
+        data, confirmed = await self.adapter.daily(*args)
+        source = ADAPTERS[self.environment].source
+        if (self.adapter.source!=source or data.get("source",source)!=source or
+                data.get("environment",self.environment)!=self.environment):
+            raise ValueError("Нет данных: источник не соответствует окружению")
+        return data,confirmed
+
+    async def portfolio(self, end, filters):
+        if not filters["category"]:
+            raise ValueError("Для P1 укажите один ПЛАН код")
+        start = end-timedelta(days=13)
+        first = end.replace(day=1)
+        offset = timedelta(days=364)
+        plan,_ = await self.read_checked(first,end,filters,True)
+        data,confirmed = await self.read_checked(start,end,filters,False)
+        history,_ = await self.read_checked(start-offset,end-offset,filters,False)
+        split,validated = await self.read_checked(start,end,filters,False,True)
+        current = table(data,start,end,filters)
+        weekly = summary(current)
+        year = summary(table(history,start-offset,end-offset,filters))
+        month = table(plan,first,end,filters,True)
+        overlap = min(14,month.height)
+        if any((month[k][-overlap:]-current[k][-overlap:]).abs().max() > .010001 for k in FIELDS):
+            raise ValueError("Факт MTD и недель не совпадает")
+        totals = summary(month,True)
+        mtd = p1.plan_bridge(totals["gp"],totals["rev"],totals["plan_gp"],totals["plan_rev"])
+        offers = matched_offers(split,filters,current)
+        result = p1.financial(filters["channel"],[weekly[k]["gp"] for k in ("previous","current")],
+                              offers,mtd,[year[k]["gp"] for k in ("previous","current")])
+        result["priority"] = p1.priority(result)
+        result["limits"] = ["Недоступные признаки: "+", ".join(result["unavailable"])]
+        if confirmed and validated:
+            by_key = {r["key"]:r for r in offers}
+            for entry in result["coverage"]["positions"]:
+                r = by_key[entry["key"]]
+                parts = factors({label:{k:r[k][i] for k in FIELDS}
+                                 for i,label in enumerate(("previous","current"))})
+                entry["factors"] = parts
+                if parts.get("price",0) < 0 or parts.get("cost",0) < 0:
+                    entry["scenario"] = p1.scenario(*r["qty"],*r["gp"],r["cost"][1])
+        else:
+            result["limits"].append("Не подтверждена датировка возвратов: только денежные вклады")
+        return dict(totals=weekly,rows=14,gp_check="ok",p1=result,mtd_from=str(first),
+                    plan_grain=[*(DIMS[k] for k in PLAN_KEYS),DAY],
+                    **{"from":str(start),"to":str(end)})
+
     async def investigate(self, end_date:str, market:str, channel:Channel, category:str="", brand:str="", item:str="",
-                          cabinet:str="", mode:Literal["weekly","trend","mtd"]="weekly") -> dict:
+                          cabinet:str="", mode:Literal["weekly","trend","mtd","p1"]="weekly") -> dict:
         """One channel per call: CL or ECOM. Never combine channels.
         Confirmed closed date YYYY-MM-DD. category=ПЛАН код, item=Товар_Но.
         weekly: two weeks; trend: 84 days. mtd sums daily plans by channel × market × ПЛАН код
         through end_date. Omit category for all codes on that market. No separate plan or
         completion rate exists for a cabinet, fulfillment scheme, brand or item.
+        p1: one category, no detail filters; weekly, MTD, prior year and matched offer coverage.
         Always retain environment and source in the report."""
         filters = dict(market=market,channel=channel,category=category,brand=brand,item=item,cabinet=cabinet)
         plan = mode=="mtd"
-        validate_filters(filters,plan)
+        validate_filters(filters,plan or mode=="p1")
         end = date.fromisoformat(end_date)
-        start = end.replace(day=1) if plan else end-timedelta(days=83 if mode=="trend" else 13)
-        data, returns_validated = await self.adapter.daily(start,end,filters,plan)
-        # Never relabel a response that already carries conflicting provenance.
         source = ADAPTERS[self.environment].source
-        if (self.adapter.source!=source or data.get("source",source)!=source or
-                data.get("environment",self.environment)!=self.environment):
-            raise ValueError("Нет данных: источник не соответствует окружению")
+        if mode=="p1":
+            return dict(environment=self.environment,source=source,mode=mode,filters=filters,
+                        **await self.portfolio(end,filters))
+        start = end.replace(day=1) if plan else end-timedelta(days=83 if mode=="trend" else 13)
+        data, returns_validated = await self.read_checked(start,end,filters,plan)
         answer = report(data,start,end,filters,plan,mode=="trend")
         if not plan and item and cabinet and returns_validated:
             answer["factors_rub"] = factors(answer["totals"])

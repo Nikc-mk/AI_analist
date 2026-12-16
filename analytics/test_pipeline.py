@@ -153,6 +153,47 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError,"Неполный ряд"):
                 await server.Analytics("TEST").investigate(str(END),market,channel,mode=mode)
 
+    async def test_p1_same_scope_and_provenance(self):
+        test = server.Analytics("TEST")
+        prod = server.Analytics("PROD")
+        for ch,delta in (("CL",-162260),("ECOM",-680)):
+            args = dict(market="WB",channel=ch,category="P4",mode="p1",end_date=str(END))
+            stored = []
+            daily = test.adapter.daily
+            async def collect(*params):
+                result = await daily(*params)
+                stored.append(result)
+                return result
+            with patch.object(test.adapter,"daily",side_effect=collect):
+                result = await test.investigate(**args)
+            self.assertEqual(result["p1"]["delta"],delta)
+            self.assertGreaterEqual(result["p1"]["coverage"]["share"],.80)
+            self.assertIn("spend",result["p1"]["ads"])
+            self.assertEqual(result["p1"]["unavailable"],["rating"])
+            ledgers = result["p1"]["coverage"]["positions"]
+            self.assertIn("clicks",ledgers[0]["observations"])
+            self.assertIn("stock",ledgers[0]["observations"])
+            with patch.object(prod.adapter,"daily",side_effect=stored):
+                checked = await prod.investigate(**args)
+            self.assertEqual(checked["p1"],result["p1"])
+            with patch.object(prod.adapter,"daily",side_effect=[(v,False) for v,_ in stored]):
+                limited = await prod.investigate(**args)
+            self.assertNotIn("factors",limited["p1"]["coverage"]["positions"][0])
+            data,_ = stored[-1]
+            for bad in (data | {"truncated":True},data | {"rows":data["rows"][:-1],"row_count":len(data["rows"])-1}):
+                with patch.object(prod.adapter,"daily",side_effect=[*stored[:-1],(bad,True)]):
+                    with self.assertRaises(ValueError):
+                        await prod.investigate(**args)
+        with patch.object(prod.adapter,"daily") as read:
+            for filters in ({"item":"301"},{"cabinet":"Кабинет 1"},{"category":""}):
+                with self.assertRaises(ValueError):
+                    await prod.investigate(**(args | filters))
+            read.assert_not_awaited()
+        query = server.dax(START,END,SCOPE,False,True)
+        self.assertIn("[Товар_Но]",query)
+        self.assertIn("[Кабинет]",query)
+        self.assertNotIn("plan_gp",query)
+
     async def test_no_cross_channel_totals(self):
         test = server.Analytics("TEST")
         with duckdb.connect(str(server.HERE.parent/"bench/private/shop.duckdb"),read_only=True,
@@ -205,7 +246,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                             {"cabinet":"Кабинет 1","mode":"mtd"},{"scheme":"FBO","mode":"mtd"},
                             {"market":""},{"mode":"demo"},{"category":"P4' OR true --"}):
                 self.assertTrue((await client.call_tool("investigate",request|invalid)).isError)
-            for mode,days in (("weekly",14),("trend",84),("mtd",23)):
+            for mode,days in (("weekly",14),("trend",84),("mtd",23),("p1",14)):
                 response = await client.call_tool("investigate",request|{"mode":mode})
                 self.assertFalse(response.isError,response.content)
                 result = response.structuredContent or json.loads(response.content[0].text)

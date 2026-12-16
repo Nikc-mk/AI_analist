@@ -97,7 +97,8 @@ def weekly(rows, g, sku, view, cab=0, brand=0):
                 SELECT (d>=DATE '2026-06-08')::INT week_id, sum(plan_gp) plan_gp,
                        sum(plan_revenue) plan_rev FROM plans
                 WHERE g=? AND d BETWEEN DATE '2026-06-01' AND DATE '2026-06-14' AND ?
-                GROUP BY week_id
+                GROUP BY week_id HAVING count(*)=7 AND count(DISTINCT d)=7
+                    AND count(plan_gp)=7 AND count(plan_revenue)=7
             )
             SELECT totals.*, {plans} FROM totals LEFT JOIN targets USING(week_id)
         """

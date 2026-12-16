@@ -166,6 +166,22 @@ def detail(g: int, view: View = "summary", sku: int = 0, cab: int = 0, brand: in
 
 
 @mcp.tool()
+def offer_weeks(g:int, channel:Literal["CL","ECOM"]) -> list[dict]:
+    """Full weekly offer ledger for synthetic P1. No top-N, plan or answer labels."""
+    if not 1 <= g <= 30:
+        raise ValueError("Ожидалась базовая группа")
+    return rows("""SELECT channel,market,sku,cab,fulfillment AS scheme,(age<7)::INT AS week_id,
+        count(*) AS records,count(DISTINCT d) AS days_loaded,sum(revenue) AS rev,sum(cogs) AS cost,
+        sum(gp) AS gp,sum(units) AS units,sum(refunds) AS refunds,avg(price) AS price,sum(ad_cost) AS ads,
+        avg(unit_cost) AS unit_cost, sum(impressions) AS shows,sum(visits) AS clicks,
+        sum(baskets) AS carts,sum(created) AS orders,last(stock ORDER BY d) AS stock,
+        last(transit ORDER BY d) AS transit,count(*) FILTER(stock=0) AS empty
+        FROM offer_day JOIN segments USING(g)
+        WHERE g=? AND channel=? AND age BETWEEN 0 AND 13
+        GROUP BY ALL ORDER BY sku,cab,week_id""",[g,channel])
+
+
+@mcp.tool()
 def bim_catalog() -> dict[str,list[str]]:
     """Допустимые имена полей и мер для bim_query."""
     return dict(dimensions=sorted(DIMENSIONS),measures=sorted(MEASURES),plan_scope=sorted(PLAN_SCOPE))

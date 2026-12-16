@@ -1,12 +1,12 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "corp/qwen",
+  "model": "litellm/quality-model",
   "policies": [
     { "action": "provider.use", "resource": "*", "effect": "deny" },
-    { "action": "provider.use", "resource": "corp", "effect": "allow" }
+    { "action": "provider.use", "resource": "litellm", "effect": "allow" }
   ],
   "providers": {
-    "corp": {
+    "litellm": {
       "name": "Corporate AI",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
@@ -14,17 +14,17 @@
         "apiKey": "{env:CORP_QWEN_API_KEY}"
       },
       "models": {
-        "qwen": {
+        "quality-model": {
           "name": "Qwen (corporate)",
-          "modelID": "YOUR_QWEN_MODEL_ID",
+          "modelID": "quality-model",
           "capabilities": {
             "tools": false,
             "input": ["text"],
             "output": ["text"]
           },
           "limit": {
-            "context": 32768,
-            "output": 4096
+            "context": 131072,
+            "output": 8192
           }
         }
       }

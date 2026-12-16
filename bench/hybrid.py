@@ -5,6 +5,7 @@ from collections import Counter
 import json
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -596,8 +597,18 @@ async def execute(args):
             save(path,report)
 
 
-if __name__=="__main__":
+def entrypoint(argv):
+    """Keep archived v1 runs readable. New paired runs have a separate, versioned schema."""
+    if "--legacy" not in argv and (any(x=="--variant" or x.startswith("--variant=") for x in argv)
+            or any(Path(x.split("=",1)[-1]).name.startswith("compare-") for x in argv)
+            or (not any(x.split("=")[0] in ("--offline","--resume","--verify","--reselect") for x in argv)
+                and any(x.split("=")[-1]=="litellm/quality-model" for x in argv))):
+        import compare
+        if not any(x.split("=")[0]=="--variant" for x in argv):
+            argv = ["--variant","hybrid",*argv]
+        return compare.main(argv)
     cli = argparse.ArgumentParser()
+    cli.add_argument("--legacy",action="store_true",help="Воспроизвести протокол v1; P1: bench/compare.py --help")
     cli.add_argument("--seed",type=int,default=42)
     cli.add_argument("--model",default=run.DEFAULT_MODEL)
     cli.add_argument("--offline",action="store_true")
@@ -606,7 +617,7 @@ if __name__=="__main__":
     mode.add_argument("--reselect",type=Path)
     mode.add_argument("--verify",type=Path,help="Повторно проверить сохранённые результаты без модели")
     cli.add_argument("--render",action="store_true",help="Пересобрать письмо и разбор после проверки")
-    args = cli.parse_args()
+    args = cli.parse_args(argv)
     if args.verify:
         try:
             report = json.loads(args.verify.read_text())
@@ -619,3 +630,7 @@ if __name__=="__main__":
             publish_local(args.verify,report)
     else:
         asyncio.run(execute(args))
+
+
+if __name__=="__main__":
+    entrypoint(sys.argv[1:])

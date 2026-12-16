@@ -63,7 +63,7 @@ def fingerprint(model):
     profiles = {a["id"]:a for a in json.loads(opencode("debug","agents")) if a["id"] in ROLES}
     if set(profiles)!=set(ROLES) or [t.name for t in tools]!=["investigate"]:
         raise ValueError("Неверный комплект рабочих профилей или MCP-инструментов")
-    paths = [ROOT/"AGENTS.md", ROOT/".opencode/CONNECTORS.md", HERE/"server.py",
+    paths = [ROOT/"AGENTS.md", ROOT/".opencode/CONNECTORS.md", HERE/"server.py", HERE/"p1.py",
              HERE/"requirements.txt", HERE/"acceptance.py", ROOT/"knowledge/rules.md",
              ROOT/"knowledge/cube_map.md"]
     paths.extend(ROOT/f".opencode/agents/{role}.md" for role in ROLES)

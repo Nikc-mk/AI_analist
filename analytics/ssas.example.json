@@ -4,5 +4,6 @@
   "catalog": "REPLACE_ME",
   "validated": false,
   "validated_plan_channels": [],
+  "signals_validated": false,
   "returns_validated": false
 }
