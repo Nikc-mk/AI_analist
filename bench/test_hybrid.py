@@ -14,9 +14,9 @@ class HybridTests(unittest.IsolatedAsyncioTestCase):
         self.answer = dict(id="H01",problem=True,status="fact",source="initial",
                            finding="ВП снизилась",alternative="Неизвестны остатки",
                            action="Сверить доступность")
-        self.case = dict(id="H01",label="Выгрузка",g=None,sku=0,refs=[0],slices={},choices=[],
+        self.case = dict(id="H01",label="Выгрузка",channel="CL",g=None,sku=0,refs=[0],slices={},choices=[],
                          hints={},finance=calculate([80,50],[7,7]),critic=self.answer)
-        self.events = [dict(tool="masked_extract",args={"scale":6},rows=[dict(days=7,gp=x) for x in (80,50)])]
+        self.events = [dict(tool="masked_extract",channel="CL",args={"scale":6},rows=[dict(days=7,gp=x) for x in (80,50)])]
         self.task = dict(id="H01",owner="Категорийный менеджер",action="Сверить остатки",
                          follow_up="Завтра проверить доступность")
 
@@ -54,6 +54,18 @@ class HybridTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             letter([self.case],[self.task])
 
+    def test_separate_letters(self):
+        other = self.case|dict(id="H02",channel="ECOM",critic=self.answer|dict(id="H02"))
+        decisions = [self.task,self.task|dict(id="H02")]
+        cl,ecom = letter([self.case,other],decisions).split("\n---\n")
+        self.assertIn("Тема: CL",cl)
+        self.assertNotIn("H02",cl)
+        self.assertIn("Тема: ECOM",ecom)
+        self.assertNotIn("H01",ecom)
+        for channel in (None,"OTHER"):
+            with self.assertRaises(ValueError):
+                letter([self.case,other|dict(channel=channel)],decisions)
+
     def test_manager_sees_plan_gap_despite_flat_week(self):
         case = self.case|dict(g=5,finance=calculate([400000,400000],[7,7]),hints=dict(gap_mtd=200000))
         card = manager_card(case)
@@ -61,6 +73,7 @@ class HybridTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(card["mtd"]["Прибыль валовая ВП, %"],0.8)
         text = letter([case],[self.task])
         self.assertIn("Отставание от плана ВП за 1–14 июня +200 000 ₽",text)
+        self.assertIn("по всем кабинетам указанного ПЛАН кода",text)
         self.assertIn("план 1 000 000 ₽, факт 800 000 ₽",text)
         self.assertIn("выполнение 80,0%",text)
         case["hints"]["worst_offer_gp"] = -8000

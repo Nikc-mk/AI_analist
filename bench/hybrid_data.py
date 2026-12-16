@@ -78,7 +78,7 @@ async def initial(call,r,events):
         if sku:
             choices += ["inventory","funnel","terms"]
         hints = {k:r[k] for k in ("worst_offer_delta","worst_offer_gp","gap_mtd","revenue_change")}
-        label = bim_names.label(r["market"],r["category"])
+        label = bim_names.label(r["market"],r["category"],channel=r.get("channel"))
     else:
         pairs = list(zip(summary[::2],summary[1::2],strict=True))
         if not pairs or any((a["week_id"],b["week_id"])!=(0,1) or
@@ -92,11 +92,11 @@ async def initial(call,r,events):
         sku = 0
         choices = ["offers","inventory","funnel","ads","returns","rating"]
         hints = {k:r[k] for k in ("worst_offer_delta","capital0","capital1","ads0","ads1")}
-        label = bim_names.label(r["market"],g,True)
+        label = bim_names.label(r["market"],g,True,r.get("channel"))
     if actual!=gp:
         raise ValueError("Оборот минус себестоимость не совпадает с итогом")
     valid = days==[7,7]
-    return dict(g=g,label=label,sku=sku,finance=calculate(gp,days,cohorts),
+    return dict(g=g,channel=r.get("channel"),label=label,sku=sku,finance=calculate(gp,days,cohorts),
                 hints=hints if valid else {},choices=choices if valid else [],refs=refs)
 
 
@@ -125,7 +125,7 @@ async def scout(call,keys,seed,events):
         data = c["raw"]["extract"]
         events.append(data)
         a,b = data["rows"]
-        cases.append(dict(g=None,label=f"Выгрузка {j+1}",sku=0,choices=[],refs=[len(events)-1],
+        cases.append(dict(g=None,channel=None,label=f"Выгрузка {j+1}",sku=0,choices=[],refs=[len(events)-1],
                           finance=calculate([a["gp"],b["gp"]],[a["days"],b["days"]]),
                           hints={k:[a[k],b[k]] for k in a if k not in ("gp","days")}))
     rng.shuffle(cases)
@@ -155,7 +155,7 @@ async def replay(case,events):
     first = events[refs[0]]
     g = case["g"]
     if g is None:
-        if first["tool"]!="masked_extract" or len(refs)!=1:
+        if first["tool"]!="masked_extract" or len(refs)!=1 or case.get("channel")!=first.get("channel"):
             raise ValueError("Недопустимый источник выгрузки")
         a,b = first["rows"]
         expected = calculate([a["gp"],b["gp"]],[a["days"],b["days"]])

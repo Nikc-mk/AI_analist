@@ -20,13 +20,13 @@ SKILLS = {
     "critic": ["analytics-superpowers","data-validation","hypothesis-testing"],
 }
 CONTRACT = """
-Данные учебные. g — 'Справочник кабинеты'[Маркетплейс] × 'Справочник товар'[ПЛАН код].
+Данные учебные. g — канал × маркетплейс × ПЛАН код. Каналы CL и ECOM анализируй раздельно.
 category=N означает ПЛАН код PN; sku = 'Справочник товар'[Товар_Но]. 0 и 1 — недели 01–07 и 08–14 июня 2026.
 gp=ВП=оборот−себестоимость, руб.; delta=gp1−gp0 всей группы, не сумма убытка SKU.
 units — продажи до возвратов, qty после, impressions — показы. day_count — загруженные дни второй недели.
 Для одного sku из view=sku проверь view=inventory и view=funnel (показы → клики → корзина → заказ → продажи).
 При наличии ищи этап просадки, отличай заказы от выкупа. В funnel _pct в процентах, cube_ctr_pct=корзины/показы.
-Для сверки мер доступны finance, traffic, balance и ads (доли от 0 до 1). План только на группе.
+Для сверки мер доступны finance, traffic, balance и ads (доли от 0 до 1). Дневной план только на группе, не на кабинете или схеме.
 gap_mtd=план ВП минус факт за обе недели. worst_offer_gp и worst_offer_delta — минимумы по SKU × кабинет.
 Верни только JSON-массив, по одной строке на каждый входной g:
 [{"g":число,"cause":"код","problem":true,"delta":целое_число_или_null,"evidence":"факты","action":"действие"}]
@@ -93,7 +93,7 @@ def ask(role, prompt, model, log, enhanced):
         folder = ROOT.parent/".opencode/skills"
         methods = "\n".join((folder/name/"SKILL.md").read_text().split("---",2)[-1] for name in skills)
         prompt = (methods + "\nАдаптация для слепого теста: только синтетика. Используй методики выше, "
-                  "не вызывай другие скиллы. Вместо analytics_demo разрешён только lab_detail для "
+                  "не вызывай другие скиллы. Вместо analytics_investigate разрешён только lab_detail для "
                   "аналитика и критика. Менеджер работает без инструментов. Приоритет у задания ниже.\n"+prompt)
     start = time.monotonic()
     cmd = ["opencode","run","--format","json","--agent","lab-"+role,"-m",model,prompt]
@@ -167,7 +167,7 @@ def draft(final,by_id):
     for r in final:
         group = by_id[r["g"]]
         label = "Проверить" if r["problem"] else "Контроль"
-        scope = bim_names.label(group["market"],group["category"],r["g"]>30)
+        scope = bim_names.label(group["market"],group["category"],r["g"]>30,group["channel"])
         lines.append(f"## {label}: {scope} ({r['cause']})")
         if group["day_count"]<7:
             lines.append("Неполная загрузка: вывод о размере потери отложен.")
@@ -215,6 +215,22 @@ def basic_signals(groups,quick):
     return signals
 
 
+def channel_batches(args,signals,log,enhanced):
+    for channel in ("CL","ECOM"):
+        group = [s for s in signals if s["channel"]==channel]
+        if not group:
+            continue
+        queue = ask("manager",f"Канал {channel}. Расставь ВСЕ группы по приоритету, начиная с убытков. "
+                    "Верни только массив целых номеров g без пропусков и повторов. "
+                    +("ads — расходы, capital — запасы в рублях.\n" if args.advanced else
+                      "gap_mtd — отставание от плана группы, у отдельных кабинетов плана нет. day_count<7 — неполная загрузка.\n")
+                    +json.dumps(group,ensure_ascii=False),args.model,log,enhanced)
+        if sorted(queue)!=sorted(s["g"] for s in group):
+            raise ValueError(f"Неверная очередь менеджера для {channel}")
+        for i in range(0,len(queue),3):
+            yield queue[i:i+3]
+
+
 def evaluate(args,signals,enhanced):
     start = time.monotonic()
     by_id = {v["g"]:v for v in signals}
@@ -224,15 +240,7 @@ def evaluate(args,signals,enhanced):
                   variant="skills" if enhanced else "baseline",
                   signals=signals,metrics=log,analyst=raw,critic=final)
     try:
-        queue = ask("manager","Расставь ВСЕ группы по приоритету, начиная с убытков. "
-                    "Верни только массив целых номеров g без пропусков и повторов. "
-                    +("ads — расходы, capital — запасы в рублях.\n" if args.advanced else
-                      "gap_mtd — отставание от плана, day_count<7 — неполная загрузка.\n")
-                    +json.dumps(signals,ensure_ascii=False),args.model,log,enhanced)
-        if sorted(queue)!=sorted(by_id):
-            raise ValueError("Неполная очередь менеджера: "+str(queue))
-        for i in range(0,len(queue),3):
-            ids = queue[i:i+3]
+        for ids in channel_batches(args,signals,log,enhanced):
             task = (ADVANCED if args.advanced else CONTRACT)+"\nГруппы: "+json.dumps([by_id[g] for g in ids],ensure_ascii=False)
             analysis = ask("analyst",task,args.model,log,enhanced)
             validate(analysis,ids)

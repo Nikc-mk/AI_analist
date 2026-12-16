@@ -3,5 +3,6 @@
   "server": "ssas.example.invalid",
   "catalog": "REPLACE_ME",
   "validated": false,
+  "validated_plan_channels": [],
   "returns_validated": false
 }

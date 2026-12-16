@@ -8,6 +8,7 @@ else:
 MEASURES = set(PLAN).union(*GROUPS.values())
 GP = "Прибыль валовая факт API, руб"
 FIELDS = {
+    "channel": ("Справочник кабинеты", "Канал"),
     "market": ("Справочник кабинеты", "Маркетплейс"),
     "cab": ("Справочник кабинеты", "Кабинет"),
     "fulfillment": ("Справочник кабинеты", "Схема работы"),
@@ -74,23 +75,33 @@ DIMENSIONS = {
     field(key):f'{alias}."{FIELDS[key][1]}"'
     for alias,keys in (
         ("t","category plan_name plan_full macro macro_name macro_full sku item_name brand lifecycle"),
-        ("a","market cab fulfillment"),
+        ("a","market channel cab fulfillment"),
         ("w","warehouse"),
     ) for key in keys.split()
 }
-PLAN_SCOPE = {field(key) for key in "market category plan_name plan_full macro macro_name macro_full".split()}
+PLAN_SCOPE = {field(key) for key in "market channel category plan_name plan_full".split()}
 
 
 def query(rows,dimensions,measures,filters=None):
     """Weekly slice by exact BIM identifiers. Keep plan and sales at their own grains."""
     filters = filters or {}
+    channel = field("channel")
+    if channel in filters and filters[channel] not in ("CL","ECOM"):
+        raise ValueError("Разрешены только CL и ECOM по отдельности")
+    if channel not in dimensions:
+        dimensions = [channel,*dimensions]
     if not measures or not set(measures)<=MEASURES or len(set(measures))!=len(measures):
         raise ValueError("Укажи уникальные имена мер из bim_catalog")
+    with_plan = bool(set(measures)&PLAN.keys())
+    market = field("market")
+    if with_plan and market not in dimensions and market not in filters:
+        dimensions = [*dimensions,market]
     scope = set(dimensions)|set(filters)
     if not scope<=DIMENSIONS.keys() or len(set(dimensions))!=len(dimensions) or field("week_start") in scope:
         raise ValueError("Укажи уникальные срезы из bim_catalog")
-    if scope-PLAN_SCOPE and set(measures)&PLAN.keys():
-        raise ValueError("У плана нет детализации по выбранному срезу")
+    if with_plan and scope-PLAN_SCOPE:
+        raise ValueError("Дневной план задан по каналу, маркетплейсу и ПЛАН коду. "
+                         "У выбранного среза нет отдельного плана и процента выполнения.")
     # Keep the offer_day columns unambiguous in the aggregate expressions.
     expressions = {k:v for group in GROUPS.values() for k,v in group.items()}
     needed = set(measures)-PLAN.keys()
@@ -101,7 +112,8 @@ def query(rows,dimensions,measures,filters=None):
     columns = [f'{expressions[k]} AS "{k}"' for k in sorted(needed)]
     dims = [f'{DIMENSIONS[k]} AS "{k}"' for k in dimensions]
     dim_names = [f'"{k}"' for k in dimensions]
-    where = "".join(f" AND {DIMENSIONS[k]}=?" for k in filters)
+    where = f" AND {DIMENSIONS[channel]} IN ('CL','ECOM')"
+    where += "".join(f" AND {DIMENSIONS[k]}=?" for k in filters)
     join = """JOIN "Справочник товар" t ON t.dim_key=o.item
               JOIN "Справочник кабинеты" a ON a.dim_key=o.acc"""
     if field("warehouse") in scope:
@@ -118,7 +130,7 @@ def query(rows,dimensions,measures,filters=None):
     )"""
     args = list(filters.values())
     source = "totals"
-    if set(measures)&PLAN.keys():
+    if with_plan:
         sql += f""", targets AS (
             SELECT date_trunc('week',p.report_date)::DATE AS "{week}",
                    {''.join(s+',' for s in dims)}
@@ -138,9 +150,10 @@ def query(rows,dimensions,measures,filters=None):
     return result
 
 
-def label(market,category,advanced=False):
+def label(market,category,advanced=False,channel=None):
     scope = f"стенд: портфель {category}" if advanced else f"{field('category')} = P{category}"
-    return f"{field('market')} = {market} · {scope}"
+    prefix = f"{field('channel')} = {channel} · " if channel else ""
+    return prefix+f"{field('market')} = {market} · {scope}"
 
 
 def named_row(row,advanced=False):

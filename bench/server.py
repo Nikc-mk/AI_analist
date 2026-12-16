@@ -26,7 +26,7 @@ def rows(sql, args=()):
 
 @mcp.tool()
 def scan(complex_cases:bool=False) -> list[dict]:
-    """Compact exam protocol. g = Маркетплейс × ПЛАН код. Use bim_scan for original names."""
+    """Compact exam protocol. g = Канал × Маркетплейс × ПЛАН код. Use bim_scan for original names."""
     if complex_cases:
         return advanced.scan(rows)
     return rows("""
@@ -34,13 +34,13 @@ def scan(complex_cases:bool=False) -> list[dict]:
       SELECT g,cab,sku,sum(gp) FILTER(age>=7) a,sum(gp) FILTER(age<7) b,
              count(DISTINCT d) FILTER(age<7) AS day_count,
              sum(revenue) FILTER(age<7) - sum(revenue) FILTER(age>=7) dr
-      FROM facts WHERE age<14 GROUP BY g,cab,sku
+        FROM facts WHERE age<14 AND g BETWEEN 1 AND 30 GROUP BY g,cab,sku
     ), p AS (SELECT g,sum(plan_gp) plan FROM plans WHERE d>=DATE '2026-06-01' GROUP BY g)
-    SELECT g,market,category,min(day_count) AS day_count,sum(a) gp0,sum(b) gp1,
+    SELECT g,market,channel,category,min(day_count) AS day_count,sum(a) gp0,sum(b) gp1,
            sum(b-a) delta,sum(dr) revenue_change,plan-sum(a+b) gap_mtd,
            min(b) worst_offer_gp,min(b-a) worst_offer_delta
     FROM weekly JOIN segments USING(g) JOIN p USING(g)
-    GROUP BY g,market,category,plan ORDER BY g
+    GROUP BY g,market,channel,category,plan ORDER BY g
     """)
 
 
@@ -175,13 +175,15 @@ def bim_catalog() -> dict[str,list[str]]:
 def bim_query(dimensions:list[str], measures:list[str], filters:dict[str,str]|None=None) -> list[dict]:
     """Срез за недели 01–07 и 08–14 июня 2026. Только имена из bim_catalog.
     Например, dimensions=["'Справочник товар'[ПЛАН код]"], measures=["Прибыль валовая факт API, руб"],
-    filters={"'Справочник кабинеты'[Маркетплейс]":"WB"}. Проценты — доли. Лимит 500 строк."""
+    filters={"'Справочник кабинеты'[Маркетплейс]":"WB"}. Канал: CL и ECOM всегда раздельно.
+    Планы суммируются по дням отдельно по маркетплейсам. Нет плана кабинета или схемы работы.
+    Проценты — доли. Лимит 500 строк."""
     return query(rows,dimensions,measures,filters)
 
 
 @mcp.tool()
 def bim_scan(complex_cases:bool=False) -> list[dict]:
-    """Сигналы по Маркетплейс × ПЛАН код. Периоды 0/1: 01–07 и 08–14 июня 2026."""
+    """Сигналы по Канал × Маркетплейс × ПЛАН код. Периоды 0/1: 01–07 и 08–14 июня 2026."""
     return [named_row(r,complex_cases) for r in scan(complex_cases)]
 
 

@@ -31,11 +31,17 @@ def build(seed):
                (1+(i-1)%30)::INT brand, (1+(i-1)%5)::INT manager,
                (1+(i-1)%100)::INT pos
         FROM range(1,1001) t(i);
-        CREATE TABLE segments AS
-        SELECT g::INT g, (1+(g-1)%10)::INT category,
+        -- g represents a unique plan scope, shared by every cabinet and scheme in it.
+        CREATE TABLE segments(
+            g INT PRIMARY KEY, category INT NOT NULL, channel VARCHAR NOT NULL, market VARCHAR NOT NULL,
+            first_cab INT, cab_count INT, scale INT, UNIQUE(channel,market,category));
+        INSERT INTO segments
+        SELECT g::INT g, (1+(g-1)%10)::INT category,IF(g%2=0,'CL','ECOM') AS channel,
                ['WB','Ozon','Яндекс Маркет'][1+(g-1)//10] market,
-               (1+(g-1)//10*3)::INT first_cab,
-               IF(g<=20,3,4)::INT cab_count FROM range(1,31) t(g);
+               (1+(g-1)//10*3+10*(g%2))::INT first_cab,
+               IF(g<=20,3,4)::INT cab_count,1 AS scale FROM range(1,31) t(g);
+        -- Extra WB/P4 controls for the working API only. No exam IDs or shared cabinets.
+        INSERT INTO segments VALUES (41,4,'ECOM','WB',11,3,2),(42,4,'OTHER','WB',21,3,3);
         CREATE TABLE calendar AS
         SELECT d::DATE d, (DATE '2026-06-14'-d::DATE)::INT age
         FROM generate_series(DATE '2024-06-15',DATE '2026-06-14',INTERVAL 1 DAY) t(d)
@@ -49,9 +55,9 @@ def build(seed):
             (first_cab+(pos-1+extra)%cab_count)::INT cab,
             (pos=1 AND extra=0) focal,
             (age<7) cur,
-            (3+sku%5+dayofweek(d)%3+
+            (scale*(3+sku%5+dayofweek(d)%3+
               IF(age>=14 AND age NOT BETWEEN 364 AND 377,
-                 (hash(sku,d,g)%3)::INT-1,0))::INT base,
+                 (hash(sku,d,g)%3)::INT-1,0)))::INT base,
             (700+sku%20*20)::INT price0
           FROM segments JOIN catalog USING(category)
           CROSS JOIN calendar CROSS JOIN range(2) e(extra)
@@ -68,7 +74,8 @@ def build(seed):
             CASE WHEN cur AND g={n} AND focal THEN price0-600
                  WHEN cur AND g={mix} AND pos<=20 THEN price0-200
                  ELSE price0 END::INT price,
-            (price0-250+IF(cur AND g={cost} AND pos<=20,190,0))::INT unit_cost
+            (price0-250+IF(cur AND g={cost} AND pos<=20,190,0)
+              +IF(cur AND g=41 AND focal,10,0))::INT unit_cost
           FROM grid
         )
         SELECT d,g,sku,cab,IF(cab%2=0,'FBS','FBO') fulfillment,
@@ -77,10 +84,13 @@ def build(seed):
           IF(cur AND g={oos} AND pos=1,0,base*10)::INT stock,
           IF(g={conv} OR (cur AND g={oos}),base*20,units*20)::INT AS impressions
         FROM offers ORDER BY g,d,sku,cab;
-        CREATE TABLE plans AS
+        CREATE TABLE plans(
+            d DATE, g INT REFERENCES segments(g), plan_revenue BIGINT NOT NULL, plan_gp BIGINT NOT NULL,
+            PRIMARY KEY(d,g));
+        INSERT INTO plans
           SELECT d,g, sum(base*price)::BIGINT plan_revenue,
                  (sum(base*250)*IF(g={plan} AND age<14,2,1))::BIGINT plan_gp
-          FROM (SELECT d,age,g, (3+sku%5+dayofweek(d)%3)::INT base,
+          FROM (SELECT d,age,g, (scale*(3+sku%5+dayofweek(d)%3))::INT base,
                        (700+sku%20*20)::INT price
                 FROM segments JOIN catalog USING(category) CROSS JOIN calendar
                 CROSS JOIN range(2) e(extra) WHERE extra=0 OR pos=1)

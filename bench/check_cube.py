@@ -65,7 +65,26 @@ def reconcile(db):
         WHERE NOT (shows>=clicks AND clicks>=carts AND carts>=order_qty
         AND order_qty=delivered_qty+cancelation_qty AND delivered_qty>=0)""").fetchone()[0]:
         raise ValueError("Нарушена учебная последовательность воронки")
-    print("Сверены продажи, возвраты и воронка за всю историю.")
+    # Check the public BIM joins too: a plan member must not fan out to individual cabinets.
+    mismatch = db.execute("""
+        WITH expected AS (
+            SELECT d,channel,market,'P'||category AS code FROM calendar CROSS JOIN segments
+        ), actual AS (
+            SELECT p.report_date AS d,a."Канал" AS channel,a."Маркетплейс" AS market,
+                   t."ПЛАН код" AS code, count(*) AS n,
+                   count(p.sales_amount) AS rev, count(p.gross_profit) AS gp,
+                   count(a."Кабинет")+count(a."Схема работы")+count(t."Товар_Но") AS details
+            FROM "План продажи МП" p
+            LEFT JOIN "Справочник кабинеты" a ON a.dim_key=p.source_base_marketplace_name_sales_model_key
+            LEFT JOIN "Справочник товар" t ON t.dim_key=p.plan_code
+            GROUP BY ALL
+        )
+        SELECT count(*) FROM expected e FULL JOIN actual a USING(d,channel,market,code)
+        WHERE e.d IS NULL OR a.n IS DISTINCT FROM 1 OR a.rev!=1 OR a.gp!=1 OR a.details!=0
+    """).fetchone()[0]
+    if mismatch:
+        raise ValueError(f"Нарушена детализация плана: канал × маркетплейс × ПЛАН код × дата: {mismatch}")
+    print("Сверены продажи, возвраты, воронка и дневные планы за всю историю.")
 
 
 if __name__=="__main__":

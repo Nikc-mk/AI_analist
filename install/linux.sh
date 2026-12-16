@@ -2,6 +2,10 @@
 # Install as the Linux user who runs OpenCode. No system Python modifications.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ $# != 1 || ( "$1" != TEST && "$1" != PROD ) ]]; then
+    echo "Использование: bash install/linux.sh TEST|PROD" >&2
+    exit 2
+fi
 [[ "$(uname -s)" == Linux ]] || { echo "Требуется Linux" >&2; exit 1; }
 export PATH="$HOME/.local/bin:$PATH"
 if ! command -v uv >/dev/null; then
@@ -34,5 +38,5 @@ if answer != dict(volume=-6300,price=-2450,cost=-4900,residual=0):
     raise SystemExit("Ошибка контрольного расчёта")
 print("Импорт библиотек и контрольный расчёт ВП: OK")
 PY
-.venv-analytics/bin/python analytics/configure.py
+.venv-analytics/bin/python analytics/configure.py --environment "$1"
 echo "Готово. Из каталога проекта проверьте: opencode mcp list"

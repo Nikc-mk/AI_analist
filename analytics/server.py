@@ -1,8 +1,9 @@
-"""Stateless, read-only MCP for aggregate sales analysis. No raw tables in tool output."""
+"""One read-only MCP contract. The process, never the caller, selects the adapter."""
+import argparse
+import asyncio
 from datetime import date, timedelta
 import json
 import math
-import sys
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
@@ -13,33 +14,51 @@ from mcp.client.stdio import stdio_client
 from mcp.server.fastmcp import FastMCP
 
 HERE = Path(__file__).resolve().parent
-if __name__=="__main__":
-    sys.path.insert(0,str(HERE.parent))
-mcp = FastMCP("analytics", log_level="WARNING")
 FIELDS = {"rev":"Оборот факт API, руб", "cost":"Себестоимость факт API, руб",
           "gp":"Прибыль валовая факт API, руб", "qty":"Оборот факт API, шт"}
 PLAN = {"plan_gp":"Прибыль валовая план, руб", "plan_rev":"Оборот план, руб"}
-DIMS = {"market":"'Справочник кабинеты'[Маркетплейс]", "category":"'Справочник товар'[ПЛАН код]",
+Channel = Literal["CL","ECOM"]
+DIMS = {"channel":"'Справочник кабинеты'[Канал]",
+        "market":"'Справочник кабинеты'[Маркетплейс]", "category":"'Справочник товар'[ПЛАН код]",
         "brand":"'Справочник товар'[Бренд]", "item":"'Справочник товар'[Товар_Но]",
         "cabinet":"'Справочник кабинеты'[Кабинет]"}
+PLAN_KEYS = ("channel","market","category")
+DAY = "'Календарь'[Дата]"
+
+
+def daily_keys(filters, plan):
+    # With no category filter MTD is a roll-up of all plan codes on this marketplace.
+    return [k for k in PLAN_KEYS if filters.get(k)] if plan else ["channel"]
+
+
+def validate_filters(filters, plan):
+    if filters.get("channel") not in ("CL","ECOM"):
+        raise ValueError("Укажите один канал: CL или ECOM")
+    if not filters.get("market","").strip():
+        raise ValueError("Укажите площадку")
+    for k,v in filters.items():
+        if not v:
+            continue
+        if plan and k not in PLAN_KEYS:
+            raise ValueError("Отдельного плана для кабинета, схемы работы, бренда или товара нет. "
+                             "План задан на день по каналу, маркетплейсу и ПЛАН коду.")
+        if not v.strip() or len(v)>150 or any(ord(ch)<32 for ch in v):
+            raise ValueError("Некорректный фильтр")
 
 
 def dax(start, end, filters, plan):
     """All identifiers are fixed; only typed dates and escaped string literals vary."""
+    validate_filters(filters,plan)
     def day(d):
         return f"DATE({d.year},{d.month},{d.day})"
-    args = ["'Календарь'[Дата]", f"DATESBETWEEN('Календарь'[Дата],{day(start)},{day(end)})"]
+    args = [DAY,*(DIMS[k] for k in daily_keys(filters,plan)),
+            f"DATESBETWEEN({DAY},{day(start)},{day(end)})"]
     for k,v in filters.items():
-        if not v:
-            continue
-        if plan and k not in ("market","category"):
-            raise ValueError("План недоступен на этом уровне")
-        if len(v)>150 or any(ord(ch)<32 for ch in v):
-            raise ValueError("Некорректный фильтр")
-        args.append('TREATAS({"'+v.replace('"','""')+'"},'+DIMS[k]+')')
+        if v:
+            args.append('TREATAS({"'+v.replace('"','""')+'"},'+DIMS[k]+')')
     fields = FIELDS | (PLAN if plan else {})
     args.extend(f'"{alias}", [{measure}]' for alias,measure in fields.items())
-    return "EVALUATE SUMMARIZECOLUMNS(\n"+",\n".join(args)+"\n) ORDER BY 'Календарь'[Дата]"
+    return "EVALUATE SUMMARIZECOLUMNS(\n"+",\n".join(args)+f"\n) ORDER BY {DAY}"
 
 
 async def fetch(params, query, limit):
@@ -56,11 +75,14 @@ async def fetch(params, query, limit):
         return json.loads(data) if isinstance(data,str) else data
 
 
-def table(payload, start, end, plan=False):
+def table(payload, start, end, filters, plan=False):
     if payload.get("truncated") is not False:
         raise ValueError("Ответ MCP усечён или полнота неизвестна")
-    names = [col.split("[")[-1].rstrip("]") for col in payload["columns"]]
-    required = ["Дата",*FIELDS,*(PLAN if plan else {})]
+    def name(col):
+        return col.split("[")[-1].rstrip("]")
+    names = [name(col) for col in payload["columns"]]
+    expected = {name(DIMS[k]):filters[k] for k in daily_keys(filters,plan)}
+    required = ["Дата",*expected,*FIELDS,*(PLAN if plan else {})]
     if len(set(names))!=len(names) or set(names)!=set(required):
         raise ValueError("Схема MCP не совпадает с шаблоном")
     rows = payload["rows"]
@@ -69,6 +91,9 @@ def table(payload, start, end, plan=False):
     clean = []
     for row in rows:
         values = dict(zip(names,row,strict=True))
+        for key,value in expected.items():
+            if values.pop(key)!=value:
+                raise ValueError(f"{key} в ответе не соответствует запросу")
         d = date.fromisoformat(values.pop("Дата").split("T")[0])
         if any(type(x) not in (int,float) or not math.isfinite(x) for x in values.values()):
             raise ValueError("BLANK или нечисловая мера: проверьте фильтр и дату")
@@ -142,90 +167,138 @@ def diagnostics(frame):
             "unusual_weekly_changes":anomalies,"note":"Сигналы для проверки, не доказательство причин."}
 
 
-def report(data,start,end,plan,stats):
-    frame = table(data,start,end,plan)
+def report(data,start,end,filters,plan,stats):
+    frame = table(data,start,end,filters,plan)
     result = {"from":str(start),"to":str(end),"rows":frame.height,
               "gp_check":"ok","totals":summary(frame,plan)}
+    if plan:
+        result["plan_grain"] = [*(DIMS[k] for k in PLAN_KEYS),DAY]
     if stats:
         result["signals"] = diagnostics(frame)
     return result
 
 
-@mcp.tool()
-def demo(group:int, stats:bool=True,
-         view:Literal["trend","summary","sku","cab","warehouse","daily","year","finance","traffic","ads","balance","inventory","funnel","bim","catalog"]="trend",
-         sku:int=0,cab:int=0,brand:int=0,dimensions:list[str]|None=None,measures:list[str]|None=None) -> dict:
-    """Synthetic DuckDB only. Groups 31..40: summary (default) or daily only. Groups 1..30:
-    catalog: exact BIM identifiers. bim: use dimensions and measures from catalog within group.
-    trend: 84 days for group; sku: Товар_Но; inventory/funnel: one Товар_Но.
-    finance/traffic/ads/balance: weekly BIM measures, fractions; optional sku/cab/brand filters.
-    Week 0: 1–7 June 2026, 1: 8–14 June 2026. year: 364 days earlier."""
-    import duckdb
-    if not 1<=group<=40:
-        raise ValueError("group=1..40")
-    if view!="bim" and (dimensions or measures):
-        raise ValueError("Именованные запросы требуют view=bim")
-    if view=="catalog":
-        from bench.server import bim_catalog
-        return {"source":"DEMO",**bim_catalog()}
-    if view=="bim":
-        if group>30:
-            raise ValueError("Для отдельных портфелей 31–40 используй summary или daily")
-        from bench.server import bim_query, rows as query_rows
-        from bench.bim_names import named_row
-        scope, = query_rows("SELECT market,category FROM segments WHERE g=?",[group])
-        filters = named_row(scope|{k:v for k,v in dict(sku=sku,cab=cab,brand=brand).items() if v})
-        return {"source":"DEMO","group":group,"filters":filters,
-                "result":bim_query(dimensions or [],measures or [],filters)}
-    if group>30 and view=="trend":
-        view="summary"
-    if view!="trend":
-        from bench.server import bim_detail
-        from bench.bim_names import named_row
-        filters = named_row({k:v for k,v in dict(sku=sku,cab=cab,brand=brand).items() if v})
-        return {"source":"DEMO","group":group,"view":view,"filters":filters,
-                "result":bim_detail(group,view,sku,cab,brand)}
-    if sku or cab or brand:
-        raise ValueError("trend доступен только на уровне группы")
-    end = date(2026,6,14)
-    start = end-timedelta(days=83)
-    with duckdb.connect(str(HERE.parent/"bench/private/shop.duckdb"),read_only=True) as db:
-        rows = db.execute("""SELECT strftime(d,'%Y-%m-%d'),SUM(revenue),SUM(cogs),SUM(gp),SUM(qty)
-                             FROM facts WHERE g=? AND d BETWEEN ? AND ? GROUP BY d""",
-                          [group,start,end]).fetchall()
-    data = {"columns":["Календарь[Дата]",*[f"[{k}]" for k in FIELDS]],
-            "rows":rows,"row_count":len(rows),"truncated":False}
-    return {"source":"DEMO","group":group,"measures":FIELDS,**report(data,start,end,False,stats)}
+class DuckDBAdapter:
+    source = "DuckDB"
+
+    async def daily(self, start, end, filters, plan):
+        import duckdb
+
+        validate_filters(filters,plan)
+        path = HERE.parent/"bench/private/shop.duckdb"
+        if not path.is_file():
+            raise ValueError("Нет данных: учебная база не подготовлена")
+        # Match the public dimension values from bench/cube.sql, never numeric lab IDs.
+        dimensions = {"brand":"'Бренд '||brand", "item":"sku::VARCHAR", "cabinet":"'Кабинет '||cab"}
+        detail = [k for k in dimensions if filters[k]]
+        predicates = "".join(f" AND {dimensions[k]}=?" for k in detail)
+        # Derive the expected segments independently of the requested dates: one missing
+        # group can otherwise disappear into a seemingly complete marketplace sum.
+        scope = """SELECT g,channel,market,'P'||category AS category FROM segments
+                   WHERE market=? AND channel=? AND (?='' OR 'P'||category=?)"""
+        args = [filters["market"],filters["channel"],filters["category"],filters["category"]]
+        if detail:
+            scope += " AND g IN (SELECT DISTINCT g FROM facts WHERE true"+predicates+")"
+            args.extend(filters[k] for k in detail)
+        keys = daily_keys(filters,plan)
+        group = ",".join(keys)
+        sql = f"""
+            WITH scope AS ({scope}), actual AS (
+              SELECT d,{group},sum(revenue) AS rev,sum(cogs) AS cost,sum(gp) AS gp,sum(qty) AS qty
+              FROM facts JOIN scope USING(g)
+              WHERE d BETWEEN ? AND ? {predicates}
+              GROUP BY d,{group} HAVING count(DISTINCT g)=(SELECT count(*) FROM scope)
+            )
+            SELECT d::VARCHAR,{group},rev,cost,gp,qty"""
+        args.extend([start,end,*(filters[k] for k in detail)])
+        if plan:
+            # Aggregate the category plans separately, before joining to daily facts.
+            sql += f""",plan_gp,plan_rev FROM actual LEFT JOIN (
+                SELECT d,{group},sum(plan_gp) plan_gp,sum(plan_revenue) plan_rev
+                FROM plans JOIN scope USING(g) WHERE d BETWEEN ? AND ? GROUP BY d,{group}
+                HAVING count(*)=(SELECT count(*) FROM scope) AND count(DISTINCT g)=count(*)
+                   AND count(plan_gp)=count(*) AND count(plan_revenue)=count(*)
+            ) USING(d,{group})"""
+            args.extend([start,end])
+        else:
+            sql += " FROM actual"
+        with duckdb.connect(str(path),read_only=True,config={"threads":3,"enable_external_access":False}) as db:
+            rows = db.execute(sql+" ORDER BY d",args).fetchall()
+        fields = FIELDS | (PLAN if plan else {})
+        return {"columns":[DAY,*(DIMS[k] for k in keys),*(f"[{k}]" for k in fields)],
+                "rows":rows,"row_count":len(rows),"truncated":False}, True
 
 
-@mcp.tool()
-async def investigate(end_date:str,market:str,category:str="",brand:str="",item:str="",cabinet:str="",
-                      mode:Literal["weekly","trend","mtd"]="weekly") -> dict:
-    """SSAS only. Confirmed closed date YYYY-MM-DD. category=ПЛАН код, item=Товар_Но.
-    weekly: two weeks; trend: 84 days; mtd: daily plans, no item/brand/cabinet filters."""
-    import asyncio
-    path = HERE/"ssas.local.json"
-    if not path.exists():
-        raise ValueError("SSAS не настроен. Подмена демонстрационными данными запрещена.")
-    cfg = json.loads(path.read_text())
-    if cfg.get("validated") is not True or not market.strip():
-        raise ValueError("Сначала подтвердите сверки и укажите площадку")
-    end = date.fromisoformat(end_date)
-    plan = mode=="mtd"
-    start = end.replace(day=1) if plan else end-timedelta(days=83 if mode=="trend" else 13)
-    filters = dict(market=market,category=category,brand=brand,item=item,cabinet=cabinet)
-    query = dax(start,end,filters,plan)
-    env = {"SSAS_SERVER":cfg["server"],"SSAS_CATALOG":cfg["catalog"],
-           "SSAS_ROW_LIMIT":"100","SSAS_QUERY_TIMEOUT":"60","PYTHONUTF8":"1"}
-    # WSLENV forwards only these variables to the Windows MCP process.
-    env["WSLENV"] = ":".join(k+"/w" for k in env)
-    params = StdioServerParameters(command=cfg["python"],args=["-m","ssas_mcp.server"],env=env)
-    data = await asyncio.wait_for(fetch(params,query,100),timeout=90)
-    answer = report(data,start,end,plan,mode=="trend")
-    if not plan and item and cabinet and cfg.get("returns_validated") is True:
-        answer["factors_rub"] = factors(answer["totals"])
-    return {"source":"SSAS","mode":mode,"filters":filters,**answer}
+class SSASAdapter:
+    source = "SSAS"
+
+    async def daily(self, start, end, filters, plan):
+        path = HERE/"ssas.local.json"
+        if not path.is_file():
+            raise ValueError("Нет данных: SSAS не настроен")
+        cfg = json.loads(path.read_text())
+        if cfg.get("validated") is not True:
+            raise ValueError("Нет данных: сначала подтвердите сверки SSAS")
+        allowed_plans = cfg.get("validated_plan_channels",[])
+        if plan and (not isinstance(allowed_plans,list) or filters["channel"] not in allowed_plans):
+            raise ValueError("Нет данных: план по выбранному каналу не подтверждён")
+        query = dax(start,end,filters,plan)
+        env = {"SSAS_SERVER":cfg["server"],"SSAS_CATALOG":cfg["catalog"],
+               "SSAS_ROW_LIMIT":"100","SSAS_QUERY_TIMEOUT":"60","PYTHONUTF8":"1"}
+        env["WSLENV"] = ":".join(k+"/w" for k in env)
+        params = StdioServerParameters(command=cfg["python"],args=["-m","ssas_mcp.server"],env=env)
+        try:
+            data = await asyncio.wait_for(fetch(params,query,100),timeout=90)
+        except Exception:
+            raise ValueError("Нет данных: запрос SSAS не выполнен. Проверьте подключение и карту мер.") from None
+        return data, cfg.get("returns_validated") is True
+
+
+ADAPTERS = {"TEST":DuckDBAdapter, "PROD":SSASAdapter}
+
+
+class Analytics(FastMCP):
+    def __init__(self, environment):
+        if environment not in ADAPTERS:
+            raise ValueError("Укажите окружение TEST или PROD")
+        super().__init__("analytics", log_level="WARNING")
+        self.environment = environment
+        self.adapter = ADAPTERS[environment]()
+        self.add_tool(self.investigate)
+
+    async def call_tool(self, name, arguments):
+        # FastMCP otherwise silently ignores unknown fields (including old demo selectors).
+        if arguments.keys() - (DIMS.keys() | {"mode","end_date"}):
+            raise ValueError("Неизвестный параметр analytics_investigate")
+        return await super().call_tool(name, arguments)
+
+    async def investigate(self, end_date:str, market:str, channel:Channel, category:str="", brand:str="", item:str="",
+                          cabinet:str="", mode:Literal["weekly","trend","mtd"]="weekly") -> dict:
+        """One channel per call: CL or ECOM. Never combine channels.
+        Confirmed closed date YYYY-MM-DD. category=ПЛАН код, item=Товар_Но.
+        weekly: two weeks; trend: 84 days. mtd sums daily plans by channel × market × ПЛАН код
+        through end_date. Omit category for all codes on that market. No separate plan or
+        completion rate exists for a cabinet, fulfillment scheme, brand or item.
+        Always retain environment and source in the report."""
+        filters = dict(market=market,channel=channel,category=category,brand=brand,item=item,cabinet=cabinet)
+        plan = mode=="mtd"
+        validate_filters(filters,plan)
+        end = date.fromisoformat(end_date)
+        start = end.replace(day=1) if plan else end-timedelta(days=83 if mode=="trend" else 13)
+        data, returns_validated = await self.adapter.daily(start,end,filters,plan)
+        # Never relabel a response that already carries conflicting provenance.
+        source = ADAPTERS[self.environment].source
+        if (self.adapter.source!=source or data.get("source",source)!=source or
+                data.get("environment",self.environment)!=self.environment):
+            raise ValueError("Нет данных: источник не соответствует окружению")
+        answer = report(data,start,end,filters,plan,mode=="trend")
+        if not plan and item and cabinet and returns_validated:
+            answer["factors_rub"] = factors(answer["totals"])
+        return {"environment":self.environment,"source":source,
+                "mode":mode,"filters":filters,**answer}
 
 
 if __name__=="__main__":
-    mcp.run()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--environment",required=True,choices=ADAPTERS)
+    Analytics(parser.parse_args().environment).run()
