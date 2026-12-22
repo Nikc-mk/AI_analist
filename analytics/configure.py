@@ -7,7 +7,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser()
-p.add_argument("--environment",required=True,choices=("TEST","PROD"))
+p.add_argument("--environment",required=True,choices=("PROD",))
 p.add_argument("--analytics-only",action="store_true",help="Only update the analytics MCP server")
 p.add_argument("--powerbi", type=Path, help="Optional path to the Power BI Authoring executable")
 p.add_argument("--host", help="Allowed SSAS hostname, without instance or credentials")

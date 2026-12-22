@@ -18,7 +18,7 @@
           "name": "Qwen (corporate)",
           "modelID": "quality-model",
           "capabilities": {
-            "tools": false,
+            "tools": true,
             "input": ["text"],
             "output": ["text"]
           },

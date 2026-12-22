@@ -2,8 +2,8 @@
 # Install as the Linux user who runs OpenCode. No system Python modifications.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ $# != 1 || ( "$1" != TEST && "$1" != PROD ) ]]; then
-    echo "Использование: bash install/linux.sh TEST|PROD" >&2
+if [[ $# != 1 || "$1" != PROD ]]; then
+    echo "Использование: bash install/linux.sh PROD" >&2
     exit 2
 fi
 [[ "$(uname -s)" == Linux ]] || { echo "Требуется Linux" >&2; exit 1; }
@@ -29,7 +29,7 @@ install_env .venv-markitdown 'markitdown-mcp==0.0.1a9'
 export PATH="$PWD/.venv-markitdown/bin:$PATH"
 export GX_ANALYTICS_ENABLED=false EVIDENTLY_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1
 .venv-analytics/bin/python - <<'PY'
-import duckdb, polars, pandas, ruptures, statsmodels.api, pyod.models.iforest
+import polars, pandas, ruptures, statsmodels.api, pyod.models.iforest
 import great_expectations, evidently, dowhy, mcp
 from analytics.server import factors
 answer = factors({"previous":dict(qty=70,rev=70000,cost=49000,gp=21000),

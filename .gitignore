@@ -24,4 +24,10 @@ opencode.jsonc
 analytics/ssas.local.json
 __pycache__/
 node_modules/
-bench/private/
+
+# Учебный стенд и его сквозные проверки — только в локальной копии
+/bench/
+/QWEN-START.md
+/analytics/_local_*.py
+*.duckdb
+*.duckdb.wal

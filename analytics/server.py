@@ -1,4 +1,4 @@
-"""One read-only MCP contract. The process, never the caller, selects the adapter."""
+"""Read-only Analytics MCP for corporate SSAS."""
 import argparse
 import asyncio
 from datetime import date, timedelta
@@ -231,68 +231,6 @@ def report(data,start,end,filters,plan,stats):
     return result
 
 
-class DuckDBAdapter:
-    source = "DuckDB"
-
-    async def daily(self, start, end, filters, plan, split=False):
-        import duckdb
-
-        schemes = validate_filters(filters,plan)
-        path = HERE.parent/"bench/private/shop.duckdb"
-        if not path.is_file():
-            raise ValueError("Нет данных: учебная база не подготовлена")
-        # Match the public dimension values from bench/cube.sql, never numeric lab IDs.
-        dimensions = {"brand":"'Бренд '||brand", "item":"sku::VARCHAR", "cabinet":"'Кабинет '||cab"}
-        detail = [k for k in dimensions if filters[k]]
-        predicates = "".join(f" AND {dimensions[k]}=?" for k in detail)
-        # Derive the expected segments independently of the requested dates: one missing
-        # group can otherwise disappear into a seemingly complete marketplace sum.
-        scope = """SELECT g,channel,market,scheme,'P'||category AS category FROM segments
-                   WHERE market=? AND channel=? AND scheme IN ? AND (?='' OR 'P'||category=?)"""
-        args = [filters["market"],filters["channel"],list(schemes),filters["category"],filters["category"]]
-        if detail:
-            scope += " AND g IN (SELECT DISTINCT g FROM facts WHERE true"+predicates+")"
-            args.extend(filters[k] for k in detail)
-        keys = DETAIL_KEYS if split else daily_keys(filters,plan)
-        group = ",".join(keys)
-        dimensions_sql = group
-        fields = FIELDS | (PLAN if plan else {})
-        extra = ""
-        if split:
-            if plan or not filters["category"]:
-                raise ValueError("Детализация только по факту категории")
-            dimensions_sql = "channel,market,scheme,category,sku::VARCHAR AS item,'Кабинет '||cab AS cabinet"
-            fields.update(SIGNALS,refunds="стенд: возвраты")
-            extra = """,sum(impressions) AS shows,sum(visits) AS clicks,sum(baskets) AS carts,
-                        sum(created) AS orders,sum(stock) AS stock,sum(transit) AS transit,
-                        sum(ad_cost) AS ads,sum(refunds) AS refunds"""
-        coverage = "" if split else """
-              QUALIFY sum(count(DISTINCT g)) OVER (PARTITION BY d)=(SELECT count(*) FROM scope)"""
-        sql = f"""
-            WITH scope AS ({scope}), actual AS (
-              SELECT d,{dimensions_sql},sum(revenue) AS rev,sum(cogs) AS cost,sum(gp) AS gp,sum(qty) AS qty
-                     {extra}
-              FROM {"offer_day" if split else "facts"} JOIN scope USING(g)
-              WHERE d BETWEEN ? AND ? AND fulfillment=scheme {predicates}
-              GROUP BY {"ALL" if split else "d,"+group} {coverage}
-            )
-            SELECT d::VARCHAR,{group},rev,cost,gp,qty"""
-        args.extend([start,end,*(filters[k] for k in detail)])
-        if plan:
-            # One daily plan per segment, joined only after aggregating the cabinets.
-            sql += f""",plan_gp,plan_rev FROM actual LEFT JOIN (
-                SELECT d,{group},plan_gp,plan_revenue AS plan_rev
-                FROM plans JOIN scope USING(g) WHERE d BETWEEN ? AND ?
-            ) USING(d,{group})"""
-            args.extend([start,end])
-        else:
-            sql += "".join(","+k for k in fields if k not in FIELDS)+" FROM actual"
-        with duckdb.connect(str(path),read_only=True,config={"threads":3,"enable_external_access":False}) as db:
-            rows = db.execute(sql+" ORDER BY d",args).fetchall()
-        return {"columns":[DAY,*(DIMS[k] for k in keys),*(f"[{k}]" for k in fields)],
-                "rows":rows,"row_count":len(rows),"truncated":False}, True
-
-
 class SSASAdapter:
     source = "SSAS"
 
@@ -317,9 +255,6 @@ class SSASAdapter:
         except Exception:
             raise ValueError("Нет данных: запрос SSAS не выполнен. Проверьте подключение и карту мер.") from None
         return data, cfg.get("returns_validated") is True
-
-
-ADAPTERS = {"TEST":DuckDBAdapter, "PROD":SSASAdapter}
 
 
 def matched_offers(payload, filters, controls):
@@ -375,23 +310,25 @@ def matched_offers(payload, filters, controls):
 
 
 class Analytics(FastMCP):
+    environment = "PROD"
+    adapter_class = SSASAdapter
+
     def __init__(self, environment):
-        if environment not in ADAPTERS:
-            raise ValueError("Укажите окружение TEST или PROD")
+        if environment != self.environment:
+            raise ValueError("Требуется окружение "+self.environment)
         super().__init__("analytics", log_level="WARNING")
-        self.environment = environment
-        self.adapter = ADAPTERS[environment]()
+        self.adapter = self.adapter_class()
         self.add_tool(self.investigate)
 
     async def call_tool(self, name, arguments):
-        # FastMCP otherwise silently ignores unknown fields (including old demo selectors).
+        # FastMCP otherwise silently ignores unknown fields.
         if arguments.keys() - (DIMS.keys() | {"mode","end_date"}):
             raise ValueError("Неизвестный параметр analytics_investigate")
         return await super().call_tool(name, arguments)
 
     async def read_checked(self, *args):
         data, confirmed = await self.adapter.daily(*args)
-        source = ADAPTERS[self.environment].source
+        source = self.adapter_class.source
         if (self.adapter.source!=source or data.get("source",source)!=source or
                 data.get("environment",self.environment)!=self.environment):
             raise ValueError("Нет данных: источник не соответствует окружению")
@@ -462,7 +399,7 @@ class Analytics(FastMCP):
         plan = mode=="mtd"
         validate_filters(filters,plan or mode=="p1")
         end = date.fromisoformat(end_date)
-        source = ADAPTERS[self.environment].source
+        source = self.adapter_class.source
         if mode=="p1":
             return dict(environment=self.environment,source=source,mode=mode,filters=filters,
                         **await self.portfolio(end,filters))
@@ -477,5 +414,5 @@ class Analytics(FastMCP):
 
 if __name__=="__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--environment",required=True,choices=ADAPTERS)
+    parser.add_argument("--environment",required=True,choices=(Analytics.environment,))
     Analytics(parser.parse_args().environment).run()

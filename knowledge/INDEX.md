@@ -1,0 +1,21 @@
+# База знаний корпоративного куба МП
+
+Только чтение. Перед выбором мер проверь [правила](rules.md) и [допуск](cube_map.md).
+Для каждого канала и площадки отдельно выбери все строки своей темы и `*`. В границах `*` означает любое допустимое значение. Без заданной схемы учти все разрешённые схемы этой пары. Прочти соответствующие `knowledge/cards/<ID>.md` по ссылкам, начиная с critical. При смене темы или среза повтори подбор.
+
+confirmed — подтверждено владельцем, verified — сверено на данных, detected — наблюдение по метаданным, требующее проверки на сервере. При противоречии укажи ID и ограничь спорный вывод. Новые факты не записывай.
+
+profit — ВП, маржа, МАКРО · sales — продажи, оборот · planning — план-факт · inventory — ТМЗ, дефицит, упущенная ВП · advertising — реклама, ДРР · buyout — выкупаемость · funnel — воронка, корзина · sku — товар и SKU площадки
+
+| ID | Темы | Канал | Площадка | Схема | Приоритет | Статус |
+|---|---|---|---|---|---|---|
+| [CL-YD-001](cards/CL-YD-001.md) | profit, sales, advertising, buyout, funnel | CL | YD | * | critical | confirmed |
+| [DAX-001](cards/DAX-001.md) | funnel | * | * | * | critical | detected |
+| [GP-01](cards/GP-01.md) | profit, sales, planning | * | * | * | critical | confirmed |
+| [MP-01](cards/MP-01.md) | * | * | * | * | critical | confirmed |
+| [PLAN-01](cards/PLAN-01.md) | planning | * | * | * | critical | confirmed |
+| [TMZ-01](cards/TMZ-01.md) | inventory, profit, sales | * | * | * | critical | confirmed |
+| [ADS-01](cards/ADS-01.md) | advertising | * | * | * | normal | detected |
+| [FBO-01](cards/FBO-01.md) | inventory | * | * | FBO | normal | detected |
+| [FUN-01](cards/FUN-01.md) | buyout, funnel, advertising | * | * | * | normal | detected |
+| [SKU-01](cards/SKU-01.md) | sku | * | * | * | normal | detected |
