@@ -100,6 +100,7 @@ SUMMARIZECOLUMNS(
 ORDER BY 'Календарь'[Дата]
 
 // Q5. ВП CL / YD / DBS: 7–13 и 14–20 декабря 2026. Сверить закрытие обеих недель.
+// Только для всей схемы. Если задан кабинет, используй Q6a и Q6b вместо Q5.
 // Первый запуск — итог по всем товарам и кабинетам среза.
 // Второй запуск — раскомментировать только строку МАКРО. Не отбирать TOPN.
 EVALUATE
@@ -118,9 +119,73 @@ SUMMARIZECOLUMNS(
     "Revenue0", CALCULATE([Оборот факт API, руб], BaseWeek),
     "Cost0", CALCULATE([Себестоимость факт API, руб], BaseWeek),
     "GP0", CALCULATE([Прибыль валовая факт API, руб], BaseWeek),
+    "Qty0", CALCULATE([Оборот факт API, шт], BaseWeek),
     "Revenue1", CALCULATE([Оборот факт API, руб], ReportWeek),
     "Cost1", CALCULATE([Себестоимость факт API, руб], ReportWeek),
     "GP1", CALCULATE([Прибыль валовая факт API, руб], ReportWeek),
+    "Qty1", CALCULATE([Оборот факт API, шт], ReportWeek),
+    "DeltaGP",
+        VAR BaseGP = CALCULATE([Прибыль валовая факт API, руб], BaseWeek)
+        VAR ReportGP = CALCULATE([Прибыль валовая факт API, руб], ReportWeek)
+        RETURN IF(NOT(ISBLANK(BaseGP) || ISBLANK(ReportGP)), ReportGP - BaseGP)
+)
+
+// Q6a. Контрольный итог одного кабинета CL / YD / DBS за две недели.
+// В обоих блоках Q6 замени <Кабинет> точным значением из задания. Запускай блоки отдельно.
+// ROW возвращает строку даже при пустом срезе. Проверь четыре поля отбора и обе недели.
+EVALUATE
+VAR BaseWeek = DATESBETWEEN('Календарь'[Дата], DATE(2026, 12, 7), DATE(2026, 12, 13))
+VAR ReportWeek = DATESBETWEEN('Календарь'[Дата], DATE(2026, 12, 14), DATE(2026, 12, 20))
+RETURN
+CALCULATETABLE(
+    ROW(
+        "Канал", SELECTEDVALUE('Справочник кабинеты'[Канал]),
+        "Маркетплейс", SELECTEDVALUE('Справочник кабинеты'[Маркетплейс]),
+        "Схема работы", SELECTEDVALUE('Справочник кабинеты'[Схема работы]),
+        "Кабинет", SELECTEDVALUE('Справочник кабинеты'[Кабинет]),
+        "Revenue0", CALCULATE([Оборот факт API, руб], BaseWeek),
+        "Cost0", CALCULATE([Себестоимость факт API, руб], BaseWeek),
+        "GP0", CALCULATE([Прибыль валовая факт API, руб], BaseWeek),
+        "Qty0", CALCULATE([Оборот факт API, шт], BaseWeek),
+        "Revenue1", CALCULATE([Оборот факт API, руб], ReportWeek),
+        "Cost1", CALCULATE([Себестоимость факт API, руб], ReportWeek),
+        "GP1", CALCULATE([Прибыль валовая факт API, руб], ReportWeek),
+        "Qty1", CALCULATE([Оборот факт API, шт], ReportWeek),
+        "DeltaGP",
+            VAR BaseGP = CALCULATE([Прибыль валовая факт API, руб], BaseWeek)
+            VAR ReportGP = CALCULATE([Прибыль валовая факт API, руб], ReportWeek)
+            RETURN IF(NOT(ISBLANK(BaseGP) || ISBLANK(ReportGP)), ReportGP - BaseGP)
+    ),
+    TREATAS({"CL"}, 'Справочник кабинеты'[Канал]),
+    TREATAS({"YD"}, 'Справочник кабинеты'[Маркетплейс]),
+    TREATAS({"DBS"}, 'Справочник кабинеты'[Схема работы]),
+    TREATAS({"<Кабинет>"}, 'Справочник кабинеты'[Кабинет])
+)
+
+// Q6b. Все МАКРО того же кабинета, включая пустой код и группы с фактом только в одной неделе.
+// Замени <Кабинет> как в Q6a. Сверь суммы по каждой неделе с Q6a до отбора лидеров.
+EVALUATE
+VAR BaseWeek = DATESBETWEEN('Календарь'[Дата], DATE(2026, 12, 7), DATE(2026, 12, 13))
+VAR ReportWeek = DATESBETWEEN('Календарь'[Дата], DATE(2026, 12, 14), DATE(2026, 12, 20))
+RETURN
+SUMMARIZECOLUMNS(
+    'Справочник кабинеты'[Канал],
+    'Справочник кабинеты'[Маркетплейс],
+    'Справочник кабинеты'[Схема работы],
+    'Справочник кабинеты'[Кабинет],
+    'Справочник товар'[МАКРО код],
+    TREATAS({"CL"}, 'Справочник кабинеты'[Канал]),
+    TREATAS({"YD"}, 'Справочник кабинеты'[Маркетплейс]),
+    TREATAS({"DBS"}, 'Справочник кабинеты'[Схема работы]),
+    TREATAS({"<Кабинет>"}, 'Справочник кабинеты'[Кабинет]),
+    "Revenue0", CALCULATE([Оборот факт API, руб], BaseWeek),
+    "Cost0", CALCULATE([Себестоимость факт API, руб], BaseWeek),
+    "GP0", CALCULATE([Прибыль валовая факт API, руб], BaseWeek),
+    "Qty0", CALCULATE([Оборот факт API, шт], BaseWeek),
+    "Revenue1", CALCULATE([Оборот факт API, руб], ReportWeek),
+    "Cost1", CALCULATE([Себестоимость факт API, руб], ReportWeek),
+    "GP1", CALCULATE([Прибыль валовая факт API, руб], ReportWeek),
+    "Qty1", CALCULATE([Оборот факт API, шт], ReportWeek),
     "DeltaGP",
         VAR BaseGP = CALCULATE([Прибыль валовая факт API, руб], BaseWeek)
         VAR ReportGP = CALCULATE([Прибыль валовая факт API, руб], ReportWeek)
