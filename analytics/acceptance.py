@@ -57,7 +57,9 @@ def fingerprint(model, service=Analytics):
     if set(profiles)!=set(ROLES) or [t.name for t in tools]!=["investigate"]:
         raise ValueError("Неверный комплект рабочих профилей или MCP-инструментов")
     paths = [ROOT/"AGENTS.md", ROOT/".opencode/CONNECTORS.md", HERE/"server.py", HERE/"p1.py", HERE/"scope.py",
-             HERE/"requirements.txt", HERE/"acceptance.py", ROOT/"knowledge/rules.md",
+             HERE/"requirements.txt", HERE/"acceptance.py", HERE/"weekly.py", HERE/"weekly_dax.py",
+             ROOT/".opencode/plugins/weekly-profit/index.js", ROOT/".opencode/plugins/weekly-profit/bridge.js",
+             ROOT/"knowledge/rules.md",
              ROOT/"knowledge/cube_map.md", ROOT/"knowledge/INDEX.md", ROOT/"knowledge/__init__.py",
              ROOT/"knowledge/__main__.py", ROOT/"knowledge/catalog.py",
              ROOT/".opencode/plugins/financial-report/index.js", ROOT/".opencode/plugins/financial-report/report.js"]

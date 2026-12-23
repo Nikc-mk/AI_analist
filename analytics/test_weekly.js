@@ -1,0 +1,155 @@
+import { expect, test } from "bun:test"
+import { execFileSync } from "node:child_process"
+import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { weeklyProfit } from "../.opencode/plugins/weekly-profit/bridge.js"
+
+const root = resolve(import.meta.dir, "..")
+const [request, tables] = JSON.parse(execFileSync("python3", ["-B", "-E", "-s", "-S", "-X", "utf8", "-c",
+  "import json; from analytics.test_weekly import REQUEST,fixture; print(json.dumps([REQUEST, fixture()]))",
+], { cwd: root, encoding: "utf8" }))
+
+function fixture() {
+  const controller = new AbortController()
+  const updates = [], actions = [], calls = []
+  const context = { agent: "build", signal: controller.signal, progress: async event => updates.push(event) }
+  const source = {
+    id: "ssas_execute_query", options: { namespace: "ssas", codemode: false },
+    async execute(input, nested) {
+      const step = ["Q6a", "Q6b", "days", "items"][calls.length]
+      calls.push(input)
+      await nested.progress({ status: "PRIVATE_PROGRESS" })
+      const table = { ...tables[step], internal: "PRIVATE_METADATA" }
+      if (step === "days") return { output: { result: table } }
+      return { content: [{ type: "text", text: JSON.stringify(table) }] }
+    },
+  }
+  const authorize = async (action, resources) => actions.push([action, resources])
+  const run = (check = authorize) => weeklyProfit(root, request, context, source, check)
+  return { run, context, actions, calls, source, controller, updates }
+}
+
+test("registered executor → isolated Python → only checked summary and stage audit", async () => {
+  const { run, actions, calls, updates } = fixture()
+  const result = await run()
+  expect(result.status).toBe("PRELIMINARY")
+  expect(result.checked_facts.length).toBeGreaterThan(0)
+  expect(result.totals.delta_gp).toBe(27)
+  expect(result.offers.share).toBe(.8)
+  expect(result.macro.share).toBe(1)
+  expect(result.audit.map(x => x.step)).toEqual(["Q6a", "Q6b", "days", "items"])
+  expect(calls.map(x => x.max_rows)).toEqual([2, 1000, 15, 10000])
+  expect(actions.filter(([action]) => action === "ssas_execute_query")).toHaveLength(4)
+  expect(actions.find(([action]) => action === "shell")[1]).toEqual(["python3 -B -E -s -S -X utf8 -m analytics.weekly"])
+  expect(JSON.stringify({ result, updates })).not.toContain("PRIVATE_")
+  expect(JSON.stringify(result)).not.toContain("EVALUATE")
+})
+
+test("Build only; missing authorizer and revoked permission stop the chain", async () => {
+  const { run, calls, context } = fixture()
+  context.agent = "manager"
+  await expect(run()).rejects.toThrow("Build")
+  context.agent = "build"
+  await expect(run(null)).rejects.toThrow("Build")
+  expect(calls).toHaveLength(0)
+  await expect(run(async action => {
+    if (action === "ssas_execute_query" && calls.length === 1) throw Error("denied")
+  })).rejects.toThrow("denied")
+  expect(calls).toHaveLength(1)
+})
+
+test("transport errors and ambiguous responses do not leak query or server message", async () => {
+  for (const reply of [null, { isError: true, content: "PRIVATE_ERROR" },
+    { content: [{ type: "text", text: "PRIVATE_DATA" }, { type: "text", text: "more" }] },
+    { content: "PRIVATE_INVALID_JSON" }]) {
+    const { run, source } = fixture()
+    source.execute = async () => {
+      if (!reply) throw Error("PRIVATE_EXCEPTION")
+      return reply
+    }
+    const result = await run()
+    expect(result.status).toBe("BLOCKED")
+    expect(result.step).toBe("Q6a")
+    expect(JSON.stringify(result)).not.toContain("PRIVATE_")
+  }
+})
+
+test("session cancellation stops Python even when a pending MCP call never returns", async () => {
+  const { run, source, controller } = fixture()
+  source.execute = (_, context) => {
+    controller.abort()
+    expect(context.signal.aborted).toBe(true)
+    return new Promise(() => {})
+  }
+  const result = await run()
+  expect(result.status).toBe("BLOCKED")
+  expect(result.reason).toContain("Отмена")
+})
+
+test("cancellation during progress prevents dispatch", async () => {
+  const { run, context, controller, calls } = fixture()
+  context.progress = async () => controller.abort()
+  expect((await run()).status).toBe("BLOCKED")
+  expect(calls).toHaveLength(0)
+})
+
+test("cancellation during an outstanding permission request does not start a query", async () => {
+  const { run, controller, calls } = fixture()
+  const result = await run(async action => {
+    if (action === "ssas_execute_query") {
+      controller.abort()
+      return new Promise(() => {})
+    }
+  })
+  expect(result.status).toBe("BLOCKED")
+  expect(calls).toHaveLength(0)
+})
+
+test("contradictory structured payload and errors inside the JSON must not pass", async () => {
+  for (const corrupt of [
+    table => ({ structuredContent: { ...table, truncated: true } }),
+    table => ({ output: { result: { ...table, row_count: 7 } } }),
+    table => ({ content: JSON.stringify({ ...table, error: "PRIVATE_ERROR" }) }),
+  ]) {
+    const { run, source } = fixture()
+    let count = 0
+    source.execute = async () => {
+      count++
+      return { content: JSON.stringify(tables.Q6a), ...corrupt(tables.Q6a) }
+    }
+    const result = await run()
+    expect(count).toBe(1)
+    expect(result.status).toBe("BLOCKED")
+    expect(JSON.stringify(result)).not.toContain("PRIVATE_ERROR")
+  }
+})
+
+test("missing resources, linked cards and corrupt worker output fail closed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "weekly-project-"))
+  try {
+    const { calls, context, source } = fixture()
+    const check = () => weeklyProfit(dir, request, context, source, async () => {})
+    await mkdir(join(dir, "knowledge"))
+    await mkdir(join(dir, "analytics"))
+    for (const name of ["knowledge/__init__.py", "knowledge/INDEX.md", "analytics/__init__.py",
+      "analytics/weekly.py", "analytics/weekly_dax.py", "analytics/p1.py", "analytics/scope.py"]) {
+      await cp(join(root, name), join(dir, name))
+    }
+    const cards = join(dir, "knowledge/cards")
+    expect((await check()).status).toBe("BLOCKED")
+    await symlink(join(root, "knowledge/cards"), cards)
+    expect((await check()).status).toBe("BLOCKED")
+    await rm(cards)
+    await cp(join(root, "knowledge/cards"), cards, { recursive: true })
+    for (const text of ["PRIVATE_DATA", JSON.stringify({ result: { status: "BLOCKED", rows: ["PRIVATE_DATA"] } })]) {
+      await writeFile(join(dir, "analytics/weekly.py"), `print(${JSON.stringify(text)})\n`)
+      const result = await check()
+      expect(result.status).toBe("BLOCKED")
+      expect(JSON.stringify(result)).not.toContain("PRIVATE_DATA")
+    }
+    expect(calls).toHaveLength(0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
