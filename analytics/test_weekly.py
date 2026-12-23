@@ -101,6 +101,203 @@ class Pilot(unittest.TestCase):
         self.assertFalse(unknown["found"])
         self.assertNotIn("rows", json.dumps(r))
 
+    def test_presence_bridges_profit_growth_and_margin_without_netting_offers(self):
+        result = self.run_case(fixture())
+        self.assertEqual(self.calls, ["Q6a", "Q6b", "days", "items"])
+        totals = result["totals"]
+        self.assertEqual(totals["unit_revenue_growth_pct"], 34.06)
+        self.assertEqual(totals["unit_gp_growth_pct"], -11.06)
+        cohorts = result["offers"]["presence"]
+        self.assertEqual(set(cohorts), {"only_base", "both", "only_current"})
+        old, both, new = (cohorts[k] for k in ("only_base", "both", "only_current"))
+        self.assertEqual([x["count"] for x in (old, both, new)], [1, 2, 1])
+        self.assertEqual([x["delta_gp"] for x in (old, both, new)], [-80, -13, 120])
+        self.assertEqual([x["gp_growth_contribution_pp"] for x in (old, both, new)], [-25.81, -4.19, 38.71])
+        self.assertEqual([x["margin_contribution_pp"] for x in (old, both, new)], [-3.14, -10.02, .58])
+        self.assertEqual(both["gp"], [230, 217])
+        self.assertEqual(both["revenue"], [730, 1060])
+        self.assertEqual(both["qty"], [8, 8])
+        self.assertEqual((both["declines"], both["offsets"]), (20, 7))
+        self.assertEqual(both["declines_share_pct"], 20)
+        self.assertEqual(both["offsets_share_pct"], 5.51)
+        self.assertEqual(both["unit_revenue"], [91.25, 132.5])
+        self.assertEqual(both["unit_revenue_growth_pct"], 45.21)
+        self.assertEqual(both["unit_gp_growth_pct"], -5.65)
+        self.assertEqual(both["margin_pct"], [31.51, 20.47])
+        self.assertEqual(both["margin_change_pp"], -11.04)
+        self.assertEqual(old["gp"], [80, None])
+        self.assertEqual(new["qty"], [None, 3])
+        self.assertEqual(new["unit_gp"], [None, 40])
+        for one in (old, new):
+            for name in ("gp_growth_pct", "qty_growth_pct", "margin_change_pp", "unit_gp_growth_pct"):
+                self.assertIsNone(one[name])
+
+    def test_macro_profiles_use_local_totals_and_an_independent_cabinet_bridge(self):
+        result = self.run_case(fixture())
+        macro = result["macro"]
+        profiles = {p["key"]: p for p in macro["profiles"]}
+        self.assertEqual(set(profiles), {"A", "B", None})
+        self.assertEqual(macro["profiles_checked"], 3)
+        self.assertEqual(macro["profile_remainder"]["count"], 0)
+        a = profiles["A"]
+        self.assertEqual(a["margin_change_pp"], -15.58)
+        self.assertEqual(a["margin_contribution_pp"], -12.23)
+        self.assertEqual(a["gp_growth_contribution_pp"], -23.55)
+        self.assertTrue(a["in_loss_selection"])
+        self.assertEqual(a["gp_vs_macro_declines_pct"], -78.49)
+        self.assertFalse(profiles["B"]["in_loss_selection"])
+        self.assertEqual(profiles["B"]["gp_vs_macro_declines_pct"], 129.03)
+        self.assertEqual(a["unit_gp"], [36.25, 31])
+        self.assertEqual(a["unit_gp_growth_pct"], -14.48)
+        self.assertEqual(a["unit_revenue_growth_pct"], 50)
+        self.assertEqual((a["count"], a["declines"], a["offsets"]), (2, 80, 7))
+        self.assertEqual(a["presence"]["both"]["gp_growth_contribution_pp"], 2.41)
+        self.assertEqual(a["presence"]["only_current"]["count"], 0)
+        self.assertEqual(a["presence"]["only_current"]["gp"], [None, None])
+        self.assertEqual(profiles[None]["presence"]["both"]["gp"], [20, 0])
+        self.assertIsNone(profiles["B"]["presence"]["only_current"]["gp_growth_contribution_pp"])
+        self.assertEqual(profiles["B"]["gp_growth_contribution_pp"], 38.71)
+        self.assertEqual(result["offers"]["margin_drag_leaders"][0]["key"], "same")
+        self.assertEqual(result["details"][0]["offers"]["margin_drag_leaders"][0]["key"], "same")
+        self.assertNotIn("rows", json.dumps(macro["profiles"]))
+
+    def test_return_only_weeks_are_not_inferred_from_sign_or_quantity(self):
+        zero = (0, 0, 0, 0)
+        pairs = [((-10, 200, -3, -1), None), (None, (-8, 1, -2, 0)), (zero, zero)]
+        cohorts = weekly.presence(pairs, [(-10, 200, -3, -1), (-8, 1, -2, 0)])
+        self.assertEqual(cohorts["only_base"]["offsets"], 3)
+        self.assertEqual(cohorts["only_current"]["declines"], 2)
+        self.assertEqual(cohorts["both"]["gp"], [0, 0])
+        for group in cohorts.values():
+            self.assertEqual(group["count"], 1)
+            self.assertIsNone(group["gp_growth_contribution_pp"])
+            self.assertIsNone(group["margin_contribution_pp"])
+            for name in ("unit_gp", "unit_revenue", "margin_pct"):
+                self.assertEqual(group[name], [None, None])
+        flat = weekly.presence([(zero, zero)], [zero, zero])
+        self.assertIsNone(flat["both"]["declines_share_pct"])
+        self.assertIsNone(flat["only_current"]["offsets_share_pct"])
+
+    def test_presence_checks_each_week_and_does_not_accumulate_tolerance(self):
+        x = (100, 40, 30, 2)
+        for bad in ([(100, 40, 31, 2)]*2, [(100, 40, 29.99, 2), (100, 40, 30.01, 2)],
+                    [x, (100, 40, 30, 2.001)], [x, None]):
+            with self.assertRaises(weekly.Block):
+                weekly.presence([(x, x)], bad)
+        with self.assertRaises(weekly.Block):
+            weekly.presence([(None, None)], [None, None])
+        # A cent within the money tolerance can distort the growth bridge by 100 pp.
+        with self.assertRaisesRegex(weekly.Block, "п.п."):
+            weekly.presence([((100, 10, .01, 1), (100, 10, 1, 1))],
+                            [(100, 10, .01, 1), (100, 10, 1.01, 1)])
+        with self.assertRaisesRegex(weekly.Block, "маржу"):
+            weekly.presence([((1, 0, 1, 1), (1, 0, 1, 1))],
+                            [(1, 0, 1, 1), (1.01, 0, 1, 1)])
+        # A recurring base margin must not turn a discrepancy of exactly 0.01 pp into a block.
+        base = (503, 0, 100, 1)
+        accepted = weekly.presence([(base, (100, 0, 10, 1))], [base, (100, 0, 10.01, 1)])
+        self.assertEqual(accepted["both"]["margin_contribution_pp"], -9.88)
+
+    def test_absent_current_macro_and_half_cent_do_not_create_false_rates_or_conflicting_totals(self):
+        pair = [(100, 5, 2.675, 1), None]
+        old = weekly.presence([pair], pair)["only_base"]
+        self.assertIsNone(old["gp_growth_contribution_pp"])
+        self.assertEqual(old["delta_gp"], -2.68)
+        coverage = weekly.p1.coverage([dict(key="a", gp=[2.675, 0])], [2.675, 0])
+        ranked = weekly.ranked({"a": pair}, coverage, pair)
+        self.assertEqual(ranked["only_base"]["delta_gp"], old["delta_gp"])
+        # Half-even rounding must be applied to 0.105, not a binary sum just above it.
+        split = [((1, 0, .1, 1), None), ((1, 0, .005, 1), None)]
+        old = weekly.presence(split, [(2, 0, .105, 2), None])["only_base"]
+        self.assertEqual(old["gp"], [.105, None])
+        self.assertEqual(old["delta_gp"], -.10)
+        self.assertEqual(old["declines"], .10)
+        # 14 versus 64 / 3: -34.375%, even though the base unit GP is recurring.
+        t = weekly.totals([(100, 5, 64, 3), (30, 5, 14, 1)])
+        self.assertEqual(t["unit_gp_growth_pct"], -34.38)
+
+    def test_profile_selection_includes_growing_margin_drag_and_reconciles_the_tail(self):
+        scope, days, _ = parameters(REQUEST)
+        before = (100, 55, 40, 1)
+        pairs = {f"M{i:02}": (before, (100, 55, 39, 1)) for i in range(15)}
+        pairs["grow"] = (before, (100, 55, 90, 1))
+        pairs["drag"] = (before, (1000, 55, 45, 1))  # GP rises but margin contribution is negative
+        offers = [dict(key=k, sku=k, channel="CL", rev=[100, b[0]], cost=[55, 55], gp=[40, b[2]], qty=[1, 1])
+                  for k, (_, b) in pairs.items()]
+        total = [(1700, 935, 680, 17), (2600, 935, 720, 17)]
+        def run(inspect):
+            return weekly.summary(scope, days, total, pairs, offers, pairs, {k:k for k in pairs}, inspect,
+                                  {k: b[2]-40 for k, (_, b) in pairs.items()})
+
+        wanted = ["M12", "M13", "M14"]
+        result = run(wanted)
+        baseline = run([])
+        self.assertEqual(result["totals"], baseline["totals"])
+        self.assertEqual(result["offers"], baseline["offers"])
+        macro = result["macro"]
+        profiles = {p["key"]:p for p in macro["profiles"]}
+        self.assertTrue({"M00", "grow", "drag", *wanted} <= profiles.keys())
+        self.assertEqual(macro["margin_drag_leaders"][0]["key"], "drag")
+        self.assertEqual(profiles["drag"]["delta_gp"], 5)
+        self.assertAlmostEqual(profiles["drag"]["margin_contribution_pp"], -13.65)
+        self.assertEqual(macro["profiles_checked"], 17)
+        self.assertEqual(macro["selected"], 12)
+        other = macro["profile_remainder"]
+        self.assertEqual(len(profiles), weekly.PROFILE_LIMIT)
+        self.assertEqual(other["count"] + len(profiles), 17)
+        self.assertTrue(set(other["next_keys"]).isdisjoint(profiles))
+        self.assertGreater(other["selected"], 0)
+        self.assertEqual(sum(p["in_loss_selection"] for p in profiles.values()) + other["selected"], 12)
+        self.assertEqual(sum(p["delta_gp"] for p in profiles.values()) + other["delta_gp"], 40)
+        for field, control in [("margin_contribution_pp", "margin_change_pp"),
+                               ("gp_growth_contribution_pp", "gp_growth_pct")]:
+            self.assertAlmostEqual(sum(p[field] for p in profiles.values()) + other[field],
+                                   result["totals"][control], delta=.05)
+
+    def test_fractional_losses_meet_coverage_before_and_after_rounding(self):
+        for losses, selected, share in [((.799, .201), 2, 1), ((.016, .004), 1, .8)]:
+            with self.subTest(losses=losses):
+                rows = [dict(key=str(i), sku=str(i), channel="CL", rev=[1, 1], cost=[0, 0],
+                             gp=[loss, 0]) for i, loss in enumerate(losses)]
+                gp = [sum(losses), 0]
+                result = weekly.p1.financial("CL", gp, rows)
+                pairs = {r["key"]: [(1, 0, r["gp"][0], 1), (1, 0, 0, 1)] for r in rows}
+                ranked = weekly.ranked(pairs, result["coverage"], [(2, 0, gp[0], 2), (2, 0, 0, 2)])
+                self.assertEqual((ranked["selected"], ranked["share"]), (selected, share))
+                result["coverage"]["share"] = .9
+                with self.assertRaises(ValueError):
+                    weekly.p1.checked_facts(gp, rows, result)
+
+    def test_macro_declines_cannot_exceed_item_declines_before_rounding(self):
+        scope, days, _ = parameters(REQUEST)
+        macros, items, offers = {}, {}, []
+        for key, sign in zip("ABCD", (-1, -1, 1, 1)):
+            base = (200, 60, 100, 1)
+            macros[key] = (base, (200, 60, 100 + sign*1.004, 1))
+            items[key] = (base, (200, 60, 100 + sign*.996, 1))
+            offers.append(dict(key=key, sku=key, channel="CL", rev=[200]*2, cost=[60]*2,
+                               gp=[100, items[key][1][2]], qty=[1, 1]))
+        with self.assertRaisesRegex(weekly.Block, "превышает"):
+            weekly.summary(scope, days, [(800, 240, 400, 4)]*2, macros, offers, items,
+                           {k:k for k in items}, [], {})
+
+    def test_tail_keeps_gross_item_movements_even_when_a_macro_nets_to_zero(self):
+        scope, days, _ = parameters(REQUEST)
+        base = (200, 60, 100, 1)
+        pairs = {str(i): (base, (200, 60, 99, 1)) for i in range(8)}
+        macros = {**pairs, "Z": [(400, 120, 200, 2)]*2}
+        pairs.update(Z1=(base, (200, 60, 0, 1)), Z2=(base, (200, 60, 200, 1)))
+        offers = [dict(key=k, sku=k, channel="CL", rev=[200]*2, cost=[60]*2, gp=[100, b[2]], qty=[1, 1])
+                  for k, (_, b) in pairs.items()]
+        total = [(2000, 600, 1000, 10), (2000, 600, 992, 10)]
+        for inspect in ([], ["Z"]):
+            macro = weekly.summary(scope, days, total, macros, offers, pairs, {k:k[0] for k in pairs}, inspect, {})["macro"]
+            rest = macro["profile_remainder"]
+            for name, amount in (("declines", 108), ("offsets", 100)):
+                self.assertEqual(sum(p[name] for p in macro["profiles"]) + rest[name], amount)
+            self.assertEqual(rest["macro_declines"], 1 if inspect else 0)
+            self.assertEqual(rest["macro_offsets"], 0)
+
     def test_estimated_cost_cannot_change_reported_gp_or_coverage(self):
         baseline = self.run_case(fixture())
         data = fixture()
@@ -444,7 +641,7 @@ class Pilot(unittest.TestCase):
         pairs = {str(i): [(1, 0, 1, 1), (1, -d, 1+d, 1)] for i, d in enumerate(changes)}
         cov = weekly.p1.coverage([dict(key=k, gp=[a[2], b[2]]) for k, (a, b) in pairs.items()], [8, 7])
         with self.assertRaises(weekly.Block):
-            weekly.ranked(pairs, cov)
+            weekly.ranked(pairs, cov, [(8, 8, 8, 8), (8, 8, 7, 8)])
         offers = [dict(key=k, sku=k, channel="CL", rev=[2, 2], cost=[1, 1], gp=[a[2], b[2]])
                   for k, (a, b) in pairs.items()]
         with self.assertRaisesRegex(ValueError, "покрытие"):

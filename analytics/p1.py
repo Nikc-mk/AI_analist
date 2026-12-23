@@ -47,8 +47,12 @@ def scenario(q0, q1, gp0, gp1, cost1=None):
     return result
 
 
+def raw_change(pair):
+    return Decimal(str(pair[1])) - Decimal(str(pair[0]))
+
+
 def change(pair):
-    return float(round(Decimal(str(pair[1]))-Decimal(str(pair[0])), 2))
+    return float(round(raw_change(pair), 2))
 
 
 def total(rows, field):
@@ -61,17 +65,22 @@ def coverage(rows, expected, target=TARGET):
         raise ValueError("Некорректная детализация или повтор предложения")
     if any(abs(x-y) > .010001 for x, y in zip(total(rows, "gp"), expected, strict=True)):
         raise ValueError("Детализация не сходится с итогом обеих недель")
-    moves = sorted((change(r["gp"]), r["key"]) for r in rows)
-    losses = round(-sum(d for d, _ in moves if d < 0), 2)
-    gains = round(sum(d for d, _ in moves if d > 0), 2)
-    selected, covered = [], 0
+    raw = {r["key"]: raw_change(r["gp"]) for r in rows}
+    moves = sorted((round(d, 2), key) for key, d in raw.items())
+    losses = -sum(d for d, _ in moves if d < 0)
+    gains = sum(d for d, _ in moves if d > 0)
+    raw_losses = -sum(d for d in raw.values() if d < 0)
+    threshold = Decimal(str(target))
+    selected, covered, raw_covered = [], 0, 0
     for d, key in moves:
-        if d >= 0 or covered >= target*losses:
+        # Rank in cents, but do not stop at an apparent 80% caused by rounding.
+        if d >= 0 or (covered >= threshold*losses and raw_covered >= threshold*raw_losses):
             break
-        selected.append(dict(key=key, delta=d))
+        selected.append(dict(key=key, delta=float(d)))
         covered -= d
-    return dict(declines=losses, offsets=gains, covered=round(covered, 2),
-                share=covered/losses if losses else None, remaining=round(losses-covered, 2),
+        raw_covered -= raw[key]
+    return dict(declines=float(losses), offsets=float(gains), covered=float(covered),
+                share=float(raw_covered/raw_losses) if raw_losses else None, remaining=float(losses-covered),
                 positions=selected, target=target)
 
 
@@ -160,11 +169,14 @@ def checked_facts(gp, rows, result):
     equal(-sum(min(0,d) for k,d in amounts.items() if k not in selected),cov["remaining"])
     equal(cov["declines"],cov["covered"]+cov["remaining"])
     equal(delta,cov["offsets"]-cov["declines"])
-    losses = {r["key"]:max(0, r["gp"][0]-r["gp"][1]) for r in rows}
-    raw_covered = fsum(losses[k] for k in selected)
+    losses = {r["key"]:max(0, -raw_change(r["gp"])) for r in rows}
+    raw_total = sum(losses.values())
+    raw_covered = sum(losses[k] for k in selected)
     if (cov["covered"]+.000001 < cov["target"]*cov["declines"] or
-            raw_covered+1e-8 < cov["target"]*fsum(losses.values())):
-        raise ValueError("Недостаточное покрытие отрицательных вкладов")
+            raw_covered < Decimal(str(cov["target"]))*raw_total or
+            abs(raw_total - Decimal(str(cov["declines"]))) > Decimal("0.01") or
+            cov["share"] != (float(raw_covered/raw_total) if raw_total else None)):
+        raise ValueError("Недостаточное или несогласованное покрытие отрицательных вкладов")
     direction = "рост" if delta>0 else "снижение" if delta<0 else "без изменения"
     facts = [f"ВП за две недели по отдельности: {gp[0]} → {gp[1]} ₽, {direction}, ΔВП {delta:+} ₽.",
              f"Снижения {cov['declines']} ₽, компенсации {cov['offsets']} ₽, вне отбора снижений {cov['remaining']} ₽."]

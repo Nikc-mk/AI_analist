@@ -12,7 +12,7 @@ export default Plugin.define({
       const source = editor.get("ssas_execute_query")
       editor.add({
         name: "weekly_profit",
-        description: "Build: предварительная сверка ВП одного кабинета CL / YD / DBS через SSAS и Python P1. end_date — последний день второй из двух соседних недель. inspect_macros — коды для раскрытия товаров внутри полного расчёта. При BLOCKED остановись.",
+        description: "Build: предварительная сверка ВП одного кабинета CL / YD / DBS через SSAS и Python P1. Вклады в рост ВП и изменение маржи: группы товаров offers.presence и профили macro.profiles. end_date — последний день второй из двух соседних недель. inspect_macros — до трёх кодов для раскрытия внутри полного расчёта. При BLOCKED остановись.",
         options: { codemode: false },
         input: {
           type: "object",
