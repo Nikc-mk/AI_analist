@@ -133,28 +133,76 @@ SUMMARIZECOLUMNS(
 // Q6a. Контрольный итог одного кабинета CL / YD / DBS за две недели.
 // В обоих блоках Q6 замени <Кабинет> точным значением из задания. Запускай блоки отдельно.
 // ROW возвращает строку даже при пустом срезе. Проверь четыре поля отбора и обе недели.
+// GPGap и SourceGap: оборот − себестоимость − ВП по мерам и суммам учтённых операций.
+// Match = 1 при совпадении меры и суммы столбца. BLANK не означает совпадения.
 EVALUATE
 VAR BaseWeek = DATESBETWEEN('Календарь'[Дата], DATE(2026, 12, 7), DATE(2026, 12, 13))
 VAR ReportWeek = DATESBETWEEN('Календарь'[Дата], DATE(2026, 12, 14), DATE(2026, 12, 20))
 RETURN
 CALCULATETABLE(
+    VAR BaseRevenue = CALCULATE([Оборот факт API, руб], BaseWeek)
+    VAR BaseCost = CALCULATE([Себестоимость факт API, руб], BaseWeek)
+    VAR BaseGP = CALCULATE([Прибыль валовая факт API, руб], BaseWeek)
+    VAR BaseQty = CALCULATE([Оборот факт API, шт], BaseWeek)
+    VAR BaseRawRevenue = CALCULATE(SUM('Продажи'[sales_amount]), BaseWeek, KEEPFILTERS('Продажи'[order_type] = "Учтенный"))
+    VAR BaseRawCost = CALCULATE(SUM('Продажи'[cost_amount]), BaseWeek, KEEPFILTERS('Продажи'[order_type] = "Учтенный"))
+    VAR BaseRawGP = CALCULATE(SUM('Продажи'[profit_amount]), BaseWeek, KEEPFILTERS('Продажи'[order_type] = "Учтенный"))
+    VAR BaseRawQty = CALCULATE(SUM('Продажи'[sales_qty]), BaseWeek, KEEPFILTERS('Продажи'[order_type] = "Учтенный"))
+    VAR ReportRevenue = CALCULATE([Оборот факт API, руб], ReportWeek)
+    VAR ReportCost = CALCULATE([Себестоимость факт API, руб], ReportWeek)
+    VAR ReportGP = CALCULATE([Прибыль валовая факт API, руб], ReportWeek)
+    VAR ReportQty = CALCULATE([Оборот факт API, шт], ReportWeek)
+    VAR ReportRawRevenue = CALCULATE(SUM('Продажи'[sales_amount]), ReportWeek, KEEPFILTERS('Продажи'[order_type] = "Учтенный"))
+    VAR ReportRawCost = CALCULATE(SUM('Продажи'[cost_amount]), ReportWeek, KEEPFILTERS('Продажи'[order_type] = "Учтенный"))
+    VAR ReportRawGP = CALCULATE(SUM('Продажи'[profit_amount]), ReportWeek, KEEPFILTERS('Продажи'[order_type] = "Учтенный"))
+    VAR ReportRawQty = CALCULATE(SUM('Продажи'[sales_qty]), ReportWeek, KEEPFILTERS('Продажи'[order_type] = "Учтенный"))
+    RETURN
     ROW(
         "Канал", SELECTEDVALUE('Справочник кабинеты'[Канал]),
         "Маркетплейс", SELECTEDVALUE('Справочник кабинеты'[Маркетплейс]),
         "Схема работы", SELECTEDVALUE('Справочник кабинеты'[Схема работы]),
         "Кабинет", SELECTEDVALUE('Справочник кабинеты'[Кабинет]),
-        "Revenue0", CALCULATE([Оборот факт API, руб], BaseWeek),
-        "Cost0", CALCULATE([Себестоимость факт API, руб], BaseWeek),
-        "GP0", CALCULATE([Прибыль валовая факт API, руб], BaseWeek),
-        "Qty0", CALCULATE([Оборот факт API, шт], BaseWeek),
-        "Revenue1", CALCULATE([Оборот факт API, руб], ReportWeek),
-        "Cost1", CALCULATE([Себестоимость факт API, руб], ReportWeek),
-        "GP1", CALCULATE([Прибыль валовая факт API, руб], ReportWeek),
-        "Qty1", CALCULATE([Оборот факт API, шт], ReportWeek),
-        "DeltaGP",
-            VAR BaseGP = CALCULATE([Прибыль валовая факт API, руб], BaseWeek)
-            VAR ReportGP = CALCULATE([Прибыль валовая факт API, руб], ReportWeek)
-            RETURN IF(NOT(ISBLANK(BaseGP) || ISBLANK(ReportGP)), ReportGP - BaseGP)
+        "Revenue0", BaseRevenue,
+        "Cost0", BaseCost,
+        "GP0", BaseGP,
+        "Qty0", BaseQty,
+        "Revenue1", ReportRevenue,
+        "Cost1", ReportCost,
+        "GP1", ReportGP,
+        "Qty1", ReportQty,
+        "DeltaGP", IF(NOT(ISBLANK(BaseGP) || ISBLANK(ReportGP)), ReportGP - BaseGP),
+        "GPGap0", IF(NOT(ISBLANK(BaseRevenue) || ISBLANK(BaseCost) || ISBLANK(BaseGP)), BaseRevenue - BaseCost - BaseGP),
+        "SourceGap0", IF(NOT(ISBLANK(BaseRawRevenue) || ISBLANK(BaseRawCost) || ISBLANK(BaseRawGP)), BaseRawRevenue - BaseRawCost - BaseRawGP),
+        "RevenueMatch0", IF(NOT(ISBLANK(BaseRevenue) || ISBLANK(BaseRawRevenue)), IF(ABS(BaseRevenue - BaseRawRevenue) <= 0.01, 1, 0)),
+        "CostMatch0", IF(NOT(ISBLANK(BaseCost) || ISBLANK(BaseRawCost)), IF(ABS(BaseCost - BaseRawCost) <= 0.01, 1, 0)),
+        "GPMatch0", IF(NOT(ISBLANK(BaseGP) || ISBLANK(BaseRawGP)), IF(ABS(BaseGP - BaseRawGP) <= 0.01, 1, 0)),
+        "QtyMatch0", IF(NOT(ISBLANK(BaseQty) || ISBLANK(BaseRawQty)), IF(ABS(BaseQty - BaseRawQty) <= 0, 1, 0)),
+        "FactRows0", CALCULATE(
+            COUNTROWS('Продажи'), BaseWeek, KEEPFILTERS('Продажи'[order_type] = "Учтенный")
+        ),
+        "CompleteRows0", CALCULATE(
+            COUNTROWS('Продажи'), BaseWeek, KEEPFILTERS('Продажи'[order_type] = "Учтенный"),
+            KEEPFILTERS(NOT(ISBLANK('Продажи'[sales_amount]))),
+            KEEPFILTERS(NOT(ISBLANK('Продажи'[cost_amount]))),
+            KEEPFILTERS(NOT(ISBLANK('Продажи'[profit_amount]))),
+            KEEPFILTERS(NOT(ISBLANK('Продажи'[sales_qty])))
+        ),
+        "GPGap1", IF(NOT(ISBLANK(ReportRevenue) || ISBLANK(ReportCost) || ISBLANK(ReportGP)), ReportRevenue - ReportCost - ReportGP),
+        "SourceGap1", IF(NOT(ISBLANK(ReportRawRevenue) || ISBLANK(ReportRawCost) || ISBLANK(ReportRawGP)), ReportRawRevenue - ReportRawCost - ReportRawGP),
+        "RevenueMatch1", IF(NOT(ISBLANK(ReportRevenue) || ISBLANK(ReportRawRevenue)), IF(ABS(ReportRevenue - ReportRawRevenue) <= 0.01, 1, 0)),
+        "CostMatch1", IF(NOT(ISBLANK(ReportCost) || ISBLANK(ReportRawCost)), IF(ABS(ReportCost - ReportRawCost) <= 0.01, 1, 0)),
+        "GPMatch1", IF(NOT(ISBLANK(ReportGP) || ISBLANK(ReportRawGP)), IF(ABS(ReportGP - ReportRawGP) <= 0.01, 1, 0)),
+        "QtyMatch1", IF(NOT(ISBLANK(ReportQty) || ISBLANK(ReportRawQty)), IF(ABS(ReportQty - ReportRawQty) <= 0, 1, 0)),
+        "FactRows1", CALCULATE(
+            COUNTROWS('Продажи'), ReportWeek, KEEPFILTERS('Продажи'[order_type] = "Учтенный")
+        ),
+        "CompleteRows1", CALCULATE(
+            COUNTROWS('Продажи'), ReportWeek, KEEPFILTERS('Продажи'[order_type] = "Учтенный"),
+            KEEPFILTERS(NOT(ISBLANK('Продажи'[sales_amount]))),
+            KEEPFILTERS(NOT(ISBLANK('Продажи'[cost_amount]))),
+            KEEPFILTERS(NOT(ISBLANK('Продажи'[profit_amount]))),
+            KEEPFILTERS(NOT(ISBLANK('Продажи'[sales_qty])))
+        )
     ),
     TREATAS({"CL"}, 'Справочник кабинеты'[Канал]),
     TREATAS({"YD"}, 'Справочник кабинеты'[Маркетплейс]),

@@ -9,7 +9,8 @@ import sys
 
 import knowledge
 from . import p1
-from .weekly_dax import DAY, DIMS, ITEM, LIMITS, MACRO, MEASURES, parameters, queries, valid_name
+from .weekly_dax import (DAY, DIMS, ITEM, LIMITS, MACRO, MEASURES, MONEY_TOLERANCE, SOURCE_COLUMNS,
+                         parameters, queries, valid_name)
 
 
 class Block(Exception):
@@ -21,15 +22,27 @@ def check(ok, message):
         raise Block(message)
 
 
+def money_gap(left, right, control=0):
+    # Subtract at the precision of the received decimals, including the 0.01 boundary.
+    return Decimal(str(left)) - Decimal(str(right)) - Decimal(str(control))
+
+
 def equal(actual, expected, field):
-    tolerance = 0 if field in ("Qty", "FactRows") else .010001
-    if abs(actual - expected) > tolerance:
+    if field in ("Qty", "FactRows"):
+        matches = actual == expected
+    else:
+        matches = abs(money_gap(actual, expected)) <= MONEY_TOLERANCE
+    if not matches:
         raise Block(f"Невязка {field}: детализация минус контроль = {actual - expected:.6f}")
 
 
 WEEK_FIELDS = tuple(k + w for w in "01" for k in MEASURES) + ("DeltaGP",)
 COUNTS = ("FactRows", "CompleteRows")
 DAY_FIELDS = (*MEASURES, *COUNTS)
+MATCHES = tuple(key + "Match" for key in SOURCE_COLUMNS)
+TOTAL_FIELDS = WEEK_FIELDS + tuple(k + w for w in "01" for k in ("GPGap", "SourceGap", *MATCHES, *COUNTS))
+FIELDS = {"Q6a": TOTAL_FIELDS, "Q6b": WEEK_FIELDS, "days": DAY_FIELDS, "items": DAY_FIELDS}
+INTEGER_FIELDS = {*COUNTS, *(k + w for w in "01" for k in (*COUNTS, *MATCHES))}
 
 
 def numeric_cell(value, count):
@@ -68,7 +81,7 @@ def numeric_cell(value, count):
 
 def normalize_facts(rows, step, formats):
     """Run after scope/schema validation; never convert IDs, dates or MCP metadata."""
-    fields = WEEK_FIELDS if step in ("Q6a", "Q6b") else DAY_FIELDS
+    fields = FIELDS[step]
     kinds = {key: set() for key in fields}
     errors = set()
     for row in rows:
@@ -80,7 +93,7 @@ def normalize_facts(rows, step, formats):
                 if all(row[k] is None for k in week):
                     nullable.update([*week, "DeltaGP"])
         for key in fields:
-            parsed, kind = numeric_cell(row[key], key in COUNTS)
+            parsed, kind = numeric_cell(row[key], key in INTEGER_FIELDS)
             kinds[key].add(kind)
             if parsed is None and not (key in nullable and kind == "null"):
                 errors.add(f"{key} ({kind})")
@@ -90,12 +103,42 @@ def normalize_facts(rows, step, formats):
         raise Block("Срез совпал. Недопустимый факт: " + ", ".join(sorted(errors)))
 
 
+def gap_status(gap):
+    if abs(gap) <= MONEY_TOLERANCE:
+        return "ok"
+    return "negative" if gap < 0 else "positive"
+
+
+def cabinet_checks(row, days):
+    """Return only dates, signs and checks. Evaluate both periods of the same Q6a row."""
+    checks = []
+    for w in "01":
+        i = 7 * int(w)
+        period = [str(days[i]), str(days[i+6])]
+        invalid = [key + w for key in MATCHES if row[key + w] not in (0, 1)]
+        if invalid:
+            checks.append(dict(period=period, ok=False, invalid_fields=invalid))
+            continue
+        local = money_gap(row["Revenue" + w], row["Cost" + w], row["GP" + w])
+        server = Decimal(str(row["GPGap" + w]))
+        source = Decimal(str(row["SourceGap" + w]))
+        mismatches = [key for key in SOURCE_COLUMNS if not row[key + "Match" + w]]
+        complete = row["FactRows" + w] > 0 and row["CompleteRows" + w] == row["FactRows" + w]
+        agrees = abs(local - server) <= MONEY_TOLERANCE
+        python, ssas, recorded = map(gap_status, (local, server, source))
+        ok = agrees and python == ssas == recorded == "ok" and not mismatches and complete
+        checks.append(dict(period=period, python=python, ssas=ssas, gap_matches=agrees, source=recorded,
+                           measure_mismatches=mismatches, complete=complete, ok=ok))
+    return checks
+
+
 def metrics(row, suffix=""):
     values = tuple(row[name + suffix] for name in MEASURES)
     if suffix and all(x is None for x in values):
         return None
     revenue, cost, gp, qty = values
-    equal(revenue - cost, gp, "GP")
+    check(gap_status(money_gap(revenue, cost, gp)) == "ok",
+          f"Невязка формулы Revenue{suffix} − Cost{suffix} − GP{suffix} в одной строке")
     return values
 
 
@@ -121,15 +164,13 @@ def table(data, step, scope):
     rows = data.get("rows")
     check(isinstance(rows, list) and type(data.get("row_count")) is int
           and 0 < len(rows) == data["row_count"] <= LIMITS[step], "MCP: нет строк или неверный row_count")
-    required = set(DIMS)
+    required = {*DIMS, *FIELDS[step]}
     if step in ("Q6b", "items"):
         required.add(MACRO)
     if step in ("days", "items"):
-        required.update([DAY, *DAY_FIELDS])
+        required.add(DAY)
         if step == "items":
             required.add(ITEM)
-    else:
-        required.update(WEEK_FIELDS)
     check(isinstance(data.get("columns"), list), "MCP: нет заголовков")
     names = [column_name(c) for c in data["columns"]]
     check(len(names) == len(required) and set(names) == required, "MCP: неверная схема столбцов")
@@ -158,7 +199,7 @@ def weekly_rows(rows, total=False):
         if None in pair:
             check(not total and any(pair) and delta is None, "Пустая неделя или неверный DeltaGP")
         else:
-            equal(pair[1][2] - pair[0][2], delta, "DeltaGP")
+            check(gap_status(money_gap(pair[1][2], pair[0][2], delta)) == "ok", "Невязка GP1 − GP0 − DeltaGP")
             check(round(delta, 2) == p1.change([pair[0][2], pair[1][2]]), "DeltaGP расходится после округления")
             deltas[code] = delta
         pairs[code] = pair
@@ -187,7 +228,7 @@ def day_row(row, days):
     return day, (*metrics(row), count)
 
 
-def daily_control(rows, days, total):
+def daily_control(rows, days, total, week_counts):
     control = {}
     for row in rows:
         day, values = day_row(row, days)
@@ -195,7 +236,9 @@ def daily_control(rows, days, total):
         control[day] = values
     check(set(days) == control.keys(), "Не все 14 дней подтверждены")
     for w in (0, 1):
-        reconcile(aggregate(control[d][:4] for d in days[7*w:7*w+7]), total[w])
+        week = [control[d] for d in days[7*w:7*w+7]]
+        check(sum(v[4] for v in week) == week_counts[w], f"FactRows{w}: число операций по дням расходится с Q6a")
+        reconcile(aggregate(v[:4] for v in week), total[w])
     return control
 
 
@@ -301,7 +344,7 @@ def summary(scope, days, total, macros, offers, observed, groups, inspect, delta
     coverage = p1.coverage(moves, gp)
     equal(coverage["offsets"] - coverage["declines"], financial["delta"], "DeltaGP")
     for field in ("declines", "offsets"):
-        check(coverage[field] <= financial["coverage"][field] + .010001,
+        check(money_gap(coverage[field], financial["coverage"][field]) <= MONEY_TOLERANCE,
               "Сумма снижений или компенсаций по МАКРО превышает сумму по товарам")
     macro = ranked(macros, coverage)
     if deltas:
@@ -329,6 +372,7 @@ def investigate(request, fetch):
     step = "input"
     counts = {}
     formats = {}
+    gp_checks = []
     try:
         scope, days, inspect = parameters(request)
         step = "knowledge"
@@ -350,8 +394,14 @@ def investigate(request, fetch):
             check(len(versions) == 1, "Версия данных изменилась")
             normalize_facts(rows, step, formats)
             if step == "Q6a":
+                check(len(rows) == 1, "Ожидался один итог кабинета")
+                gp_checks = cabinet_checks(rows[0], days)
+                failed = ["…".join(c["period"]) for c in gp_checks if not c["ok"]]
+                check(not failed, "Не прошёл контроль итога кабинета (Revenue − Cost − GP, меры и полнота "
+                      "операций): " + ", ".join(failed) + ". См. gp_checks.")
                 totals_by_key, _ = weekly_rows(rows, total=True)
                 total = totals_by_key[None]
+                week_counts = [rows[0]["FactRows" + w] for w in "01"]
             elif step == "Q6b":
                 macros, deltas = weekly_rows(rows)
                 for w in (0, 1):
@@ -359,12 +409,13 @@ def investigate(request, fetch):
                     check(part, "Нет МАКРО за одну из недель")
                     reconcile(aggregate(part), total[w])
             elif step == "days":
-                control = daily_control(rows, days, total)
+                control = daily_control(rows, days, total, week_counts)
             elif step == "items":
                 offers, observed, groups = detail(rows, scope, days, control, macros, total)
         step = "P1"
         result = summary(scope, days, total, macros, offers, observed, groups, inspect, deltas)
-        result.update(rules=rules, row_counts=counts, numeric_formats=formats, version_checked=None not in versions,
+        result.update(rules=rules, row_counts=counts, numeric_formats=formats, gp_checks=gp_checks,
+                      version_checked=None not in versions,
                       limits=["Только сверка загруженного факта, закрытие и допуск не подтверждены.",
                               "Нет данных ТМЗ. Нет плана, локальных ДРР и выкупаемости кабинета.",
                               "МАКРО и предложения не складывать. До 3 лидеров каждого знака, покрытие по полному составу.",
@@ -376,7 +427,8 @@ def investigate(request, fetch):
         reason = {"input": "Нужны CL / YD / DBS, точный кабинет, дата YYYY-MM-DD и до трёх МАКРО.",
                   "knowledge": "Проверьте карточки и указатель.",
                   "P1": "Не сошлись суммы, состав или покрытие P1."}.get(step, "Проверьте формат ответа MCP.")
-    return dict(status="BLOCKED", step=step, reason=reason, row_counts=counts, numeric_formats=formats)
+    return dict(status="BLOCKED", step=step, reason=reason, row_counts=counts,
+                numeric_formats=formats, gp_checks=gp_checks)
 
 
 def send(**message):

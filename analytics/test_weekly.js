@@ -68,6 +68,25 @@ test("Q6a reports safe column types and stops before requesting any more data", 
   expect(JSON.stringify(result)).not.toContain("830")
 })
 
+test("Q6a returns only the two formula checks, never the gap or the affected amounts", async () => {
+  const { run, source, calls } = fixture()
+  const original = source.execute
+  source.execute = async (...args) => {
+    const reply = await original(...args)
+    const table = JSON.parse(reply.content[0].text)
+    table.rows[0][table.columns.indexOf("[Cost0]")] = "538,2500"
+    table.rows[0][table.columns.indexOf("[GPGap0]")] = -18.25
+    table.rows[0][table.columns.indexOf("[SourceGap0]")] = -18.25
+    return { content: JSON.stringify(table) }
+  }
+  const result = await run()
+  expect(result.status).toBe("BLOCKED")
+  expect(calls).toHaveLength(1)
+  expect(result.gp_checks[0]).toMatchObject({ python: "negative", ssas: "negative", gap_matches: true })
+  expect(result.gp_checks[1].ok).toBe(true)
+  expect(JSON.stringify(result)).not.toMatch(/PRIVATE_|538|18\.25|детализация|checked_facts/)
+})
+
 test("Build only; missing authorizer and revoked permission stop the chain", async () => {
   const { run, calls, context } = fixture()
   context.agent = "manager"

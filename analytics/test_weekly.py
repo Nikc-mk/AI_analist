@@ -15,6 +15,7 @@ REQUEST = dict(channel="CL", market="YD", scheme="DBS", cabinet='Кабинет 
 SCOPE = ["CL", "YD", "DBS", REQUEST["cabinet"]]
 DIMS = ["Канал", "Маркетплейс", "Схема работы", "Кабинет"]
 WEEK = ["Revenue0", "Cost0", "GP0", "Qty0", "Revenue1", "Cost1", "GP1", "Qty1", "DeltaGP"]
+CHECKS = ["GPGap", "SourceGap", "RevenueMatch", "CostMatch", "GPMatch", "QtyMatch", "FactRows", "CompleteRows"]
 DAY = ["Revenue", "Cost", "GP", "Qty", "FactRows", "CompleteRows"]
 
 
@@ -25,7 +26,8 @@ def fixture():
 
     # +27 total = -80 exit, -20 matched decline, +7 matched growth, +120 entry.
     # A nets to -73, B is absent from the comparable-only ranking.
-    total = table(WEEK, [[830, 520, 310, 9, 1360, 1023, 337, 11, 27]])
+    total = table(WEEK + [name + w for w in "01" for name in CHECKS],
+                  [[830, 520, 310, 9, 1360, 1023, 337, 11, 27, *([0, 0, 1, 1, 1, 1, 9, 9] * 2)]])
     macro = table(["МАКРО код", *WEEK], [
         ["A", 800, 510, 290, 8, 1050, 833, 217, 7, -73],
         ["B", None, None, None, None, 300, 180, 120, 3, None],
@@ -49,6 +51,12 @@ def fixture():
                 items=table(["Дата", "МАКРО код", "Товар_Но", *DAY], items))
 
 
+def set_total(data, **values):
+    table = data["Q6a"]
+    for key, value in values.items():
+        table["rows"][0][table["columns"].index(f"[{key}]")] = value
+
+
 class Pilot(unittest.TestCase):
     def run_case(self, data, request=REQUEST):
         self.calls = []
@@ -68,6 +76,8 @@ class Pilot(unittest.TestCase):
         self.assertEqual(set(r["rules"]), {"CL-YD-001", "GP-01", "TMZ-01", "MP-01", "SKU-01"})
         self.assertTrue(r["checked_facts"])
         self.assertFalse(r["version_checked"])
+        self.assertEqual([c["period"] for c in r["gp_checks"]], r["periods"])
+        self.assertTrue(all(c["ok"] for c in r["gp_checks"]))
         self.assertEqual(r["flags"], [])
         totals = r["totals"]
         self.assertEqual(totals["delta_gp"], 27)
@@ -90,6 +100,99 @@ class Pilot(unittest.TestCase):
         self.assertIsNone(b["offers"]["share"])
         self.assertFalse(unknown["found"])
         self.assertNotIn("rows", json.dumps(r))
+
+    def test_gp_mismatch_checks_both_weeks_before_stopping_at_q6a(self):
+        data = fixture()
+        set_total(data, Revenue0=830.0, Cost0="520,0000", GP0="328,2500", GPGap0=-18.25, SourceGap0="-18,2500",
+                  Revenue1=1360.0, Cost1="1023,0000", GP1="313,5000", GPGap1=23.5, GPMatch1=0, DeltaGP="-14,7500")
+        with patch.object(weekly.p1, "financial") as financial:
+            r = self.run_case(data)
+            financial.assert_not_called()
+        self.assertEqual(self.calls, ["Q6a"])
+        self.assertEqual(r["status"], "BLOCKED")
+        self.assertEqual(r["row_counts"], {"Q6a": 1})
+        self.assertIn("Revenue", r["reason"])
+        self.assertNotIn("детализация", r["reason"])
+        a, b = r["gp_checks"]
+        self.assertEqual(a, dict(period=["2026-12-25", "2026-12-31"], python="negative", ssas="negative",
+                                 gap_matches=True, source="negative", measure_mismatches=[], complete=True, ok=False))
+        self.assertEqual(b, dict(period=["2027-01-01", "2027-01-07"], python="positive", ssas="positive",
+                                 gap_matches=True, source="ok", measure_mismatches=["GP"], complete=True, ok=False))
+        for value in ("18.25", "23.5", "328,25", "313,5", "830", "totals", "checked_facts"):
+            self.assertNotIn(value, str(r))
+
+    def test_one_week_only_transport_mismatch_or_incomplete_source(self):
+        for key, value, field, expected in [
+                ("Cost1", "1027,2500", "python", "negative"),
+                ("GPGap1", "4,2500", "ssas", "positive"),
+                ("SourceGap1", -2, "source", "negative"),
+                ("RevenueMatch1", 0, "measure_mismatches", ["Revenue"]),
+                ("QtyMatch1", 0, "measure_mismatches", ["Qty"]),
+                ("CompleteRows1", 8, "complete", False)]:
+            with self.subTest(key=key):
+                data = fixture()
+                set_total(data, **{key: value})
+                r = self.run_case(data)
+                self.assertEqual(self.calls, ["Q6a"])
+                self.assertEqual(r["status"], "BLOCKED")
+                a, b = r["gp_checks"]
+                self.assertTrue(a["ok"])
+                self.assertFalse(b["ok"])
+                self.assertEqual(b[field], expected)
+                self.assertEqual(b["gap_matches"], key not in ("Cost1", "GPGap1"))
+                self.assertIn("2027-01-01", r["reason"])
+                self.assertNotIn("2026-12-25", r["reason"])
+
+    def test_q6a_does_not_ignore_missing_invalid_or_inconsistent_controls(self):
+        data = fixture()
+        table = data["Q6a"]
+        width = len(DIMS) + len(WEEK)
+        table["columns"] = table["columns"][:width]
+        table["rows"][0] = table["rows"][0][:width]
+        self.assertIn("схема", self.run_case(data)["reason"])
+        self.assertEqual(self.calls, ["Q6a"])
+        data = fixture()
+        data["Q6a"]["rows"] *= 2
+        data["Q6a"]["row_count"] = 2
+        self.assertEqual(self.run_case(data)["gp_checks"], [])
+        self.assertEqual(self.calls, ["Q6a"])
+        for name, value in [("GPGap0", None), ("SourceGap1", "PRIVATE_VALUE"), ("GPMatch0", True),
+                            ("CostMatch0", 2), ("FactRows0", 0), ("CompleteRows1", -1)]:
+            data = fixture()
+            set_total(data, **{name: value})
+            r = self.run_case(data)
+            self.assertEqual(r["status"], "BLOCKED")
+            self.assertEqual(self.calls, ["Q6a"])
+            self.assertNotIn("PRIVATE_VALUE", str(r))
+        data = fixture()
+        for sign in (-1, 1):
+            set_total(data, GPGap0=sign*.01, SourceGap0=sign*.01)
+            self.assertEqual(self.run_case(data)["status"], "PRELIMINARY")
+            set_total(data, GPGap0=sign*.010001)
+            self.assertEqual(self.run_case(data)["status"], "BLOCKED")
+        data = fixture()
+        set_total(data, GP0=313, GPGap0=-12)
+        self.assertFalse(self.run_case(data)["gp_checks"][0]["gap_matches"])
+
+    def test_invalid_match_flag_keeps_other_week_and_does_not_claim_discrepancy(self):
+        data = fixture()
+        set_total(data, GPMatch1=2)
+        r = self.run_case(data)
+        self.assertEqual(self.calls, ["Q6a"])
+        self.assertEqual(r["status"], "BLOCKED")
+        a, b = r["gp_checks"]
+        self.assertTrue(a["ok"])
+        self.assertEqual(b, dict(period=["2027-01-01", "2027-01-07"], ok=False, invalid_fields=["GPMatch1"]))
+
+    def test_weekly_row_counts_must_match_each_seven_day_sum(self):
+        data = fixture()
+        set_total(data, FactRows0=10, CompleteRows0=10, FactRows1=8, CompleteRows1=8)
+        with patch.object(weekly.p1, "financial") as financial:
+            r = self.run_case(data)
+            self.assertEqual(self.calls, ["Q6a", "Q6b", "days"])
+            self.assertEqual(r["status"], "BLOCKED")
+            self.assertIn("FactRows0", r["reason"])
+            financial.assert_not_called()
 
     def test_numeric_mcp_text_preserves_all_financial_checks(self):
         baseline = self.run_case(fixture())
