@@ -1,6 +1,7 @@
 """Deterministic analysis of a single, reconciled channel and scope. No exam keys or I/O."""
 from collections import defaultdict
-from math import ceil, isfinite
+from decimal import Decimal
+from math import ceil, fsum, isfinite
 
 
 if __package__:
@@ -9,6 +10,8 @@ else:
     from scope import CHANNELS, COMBINATIONS
 
 TARGET = .80
+API_COST_NOTE = ("GP-01: оборот и ВП — самостоятельные меры факт API. Себестоимость — условная средняя "
+                 "по партиям товара в остатке в месяце продажи. Только справочно, не для расчёта или объяснения ВП.")
 
 
 def plan_bridge(gp, rev, plan_gp, plan_rev):
@@ -31,20 +34,21 @@ def scenario(q0, q1, gp0, gp1, cost1=None):
     """Two separate constant-volume / constant-unit-margin scenarios, not a forecast."""
     if min(q0, q1, gp0) <= 0 or gp1 >= gp0:
         return None
+    required = ceil(Decimal(str(gp0))*Decimal(str(q1))/Decimal(str(gp1))) if gp1 > 0 else None
     result = dict(base_units=q0, units=q1, base_unit_gp=round(gp0/q0, 2),
-                  unit_gp=round(gp1/q1, 2), required_units=ceil(gp0*q1/gp1) if gp1 > 0 else None,
-                  required_unit_gp=round(gp0/q1,2), price_step=round((gp0-gp1)/q1, 2))
+                  unit_gp=round(gp1/q1, 2), required_units=required,
+                  required_unit_gp=round(gp0/q1,2))
     if cost1 is not None:
-        # Fixed current mix and unit cost. Round the threshold price upwards, not to nearest.
+        # Only for a ledger with actual unit costs, never the API stock estimate.
         price = ceil(100*(gp0+cost1)/q1)/100
-        result.update(current_price=round((gp1+cost1)/q1,2),required_price=price,
+        result.update(price_step=round((gp0-gp1)/q1, 2), current_price=round((gp1+cost1)/q1,2),required_price=price,
                       sensitivity=[dict(demand_pct=p,gp=round((q1*price-cost1)*p/100,2))
                                    for p in (80,90,100,110,120)])
     return result
 
 
 def change(pair):
-    return round(pair[1]-pair[0], 2)
+    return float(round(Decimal(str(pair[1]))-Decimal(str(pair[0])), 2))
 
 
 def total(rows, field):
@@ -139,8 +143,11 @@ def checked_facts(gp, rows, result):
             raise ValueError("Невязка контрольного денежного моста")
     delta = result["delta"]
     equal(delta,gp[1]-gp[0])
-    equal(delta,sum(r["rev"][1]-r["rev"][0]-r["cost"][1]+r["cost"][0] for r in rows))
-    amounts = {r["key"]:round(r["gp"][1]-r["gp"][0],2) for r in rows}
+    # Compare unrounded reported GP in each period, even when errors cancel in the delta.
+    for w in (0, 1):
+        equal(gp[w], fsum(r["gp"][w] for r in rows))
+    equal(delta, fsum(r["gp"][1]-r["gp"][0] for r in rows))
+    amounts = {r["key"]:change(r["gp"]) for r in rows}
     cov = result["coverage"]
     selected = set()
     for pos in cov["positions"]:
@@ -153,7 +160,10 @@ def checked_facts(gp, rows, result):
     equal(-sum(min(0,d) for k,d in amounts.items() if k not in selected),cov["remaining"])
     equal(cov["declines"],cov["covered"]+cov["remaining"])
     equal(delta,cov["offsets"]-cov["declines"])
-    if cov["declines"] and cov["covered"]+.000001 < cov["target"]*cov["declines"]:
+    losses = {r["key"]:max(0, r["gp"][0]-r["gp"][1]) for r in rows}
+    raw_covered = fsum(losses[k] for k in selected)
+    if (cov["covered"]+.000001 < cov["target"]*cov["declines"] or
+            raw_covered+1e-8 < cov["target"]*fsum(losses.values())):
         raise ValueError("Недостаточное покрытие отрицательных вкладов")
     direction = "рост" if delta>0 else "снижение" if delta<0 else "без изменения"
     facts = [f"ВП за две недели по отдельности: {gp[0]} → {gp[1]} ₽, {direction}, ΔВП {delta:+} ₽.",
@@ -185,7 +195,7 @@ def check_scheme_plans(rows, plan, scheme_plans):
 
 
 def financial(channel, gp, rows, plan=None, year=None, scheme_plans=None):
-    """Source-independent checks shared with analytics_investigate(mode='p1')."""
+    """Reconcile supplied GP to the two control totals, never infer it from cost."""
     if channel not in CHANNELS:
         raise ValueError("Нужен один канал")
     if any(len(pair)!=2 or any(type(x) not in (int,float) or not isfinite(x) for x in pair)
@@ -196,13 +206,14 @@ def financial(channel, gp, rows, plan=None, year=None, scheme_plans=None):
             raise ValueError("Обнаружен другой канал")
         if ("market" in row or "scheme" in row) and (channel,row.get("market"),row.get("scheme")) not in COMBINATIONS:
             raise ValueError("Недопустимое сочетание канала, площадки и схемы работы")
+        if not {"rev", "cost", "gp"} <= row.keys():
+            raise ValueError("Неполные показатели предложения")
         for k, pair in row.items():
             if k in ("key","sku","channel","market","scheme","cab"):
                 continue
-            if len(pair) != 2 or any(type(x) not in (int,float) or not isfinite(x) for x in pair):
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2 or any(
+                    type(x) not in (int,float) or not isfinite(x) for x in pair):
                 raise ValueError("BLANK или некорректная пара: "+k)
-        if any(abs(a-b-c) > .010001 for a,b,c in zip(row["rev"],row["cost"],row["gp"])):
-            raise ValueError("ВП предложения не сходится")
     detail = coverage(rows, gp)
     worst = min(rows, key=lambda r: (change(r["gp"]), r["key"]))
     negative = min(r["gp"][1] for r in rows)
@@ -220,7 +231,7 @@ def financial(channel, gp, rows, plan=None, year=None, scheme_plans=None):
         flags.append("A04")
     checks = []
     if negative < 0:
-        checks.append("Сверить возвраты, дату себестоимости и убыточные предложения")
+        checks.append("Сверить возвраты, корректировки и ВП убыточных предложений")
     if detail["offsets"] and detail["declines"]:
         checks.append("Сопоставить предложения одного товара по кабинетам до вывода о потере")
     if gap > 0 or shortfalls:
@@ -309,7 +320,7 @@ def factor_bridge(rows):
 
 
 def prepare(case):
-    """No hidden labels. Convert complete observations into an auditable set of pairs."""
+    """Separate unit-cost ledger with known reversals; not the corporate API feed."""
     days = case["days"]
     views = {"base":{"days":days}}
     if days != [7,7]:
@@ -345,6 +356,9 @@ def prepare(case):
     if "year" in case:
         views["year"] = {"gp":case["year"]}
     detail = financial(case["channel"],gp,rows,plan,case.get("year"),scheme_plans)
+    for row in rows:
+        if any(abs(a-b-c) > .010001 for a,b,c in zip(row["rev"],row["cost"],row["gp"])):
+            raise ValueError("ВП предложения не сходится")
     views.update(driver_views(rows,detail))
     if "inventory" in views and "capital" in views["inventory"]:
         detail["stock_value"] = views["inventory"]["capital"]

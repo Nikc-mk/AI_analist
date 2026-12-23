@@ -15,7 +15,7 @@ REQUEST = dict(channel="CL", market="YD", scheme="DBS", cabinet='Кабинет 
 SCOPE = ["CL", "YD", "DBS", REQUEST["cabinet"]]
 DIMS = ["Канал", "Маркетплейс", "Схема работы", "Кабинет"]
 WEEK = ["Revenue0", "Cost0", "GP0", "Qty0", "Revenue1", "Cost1", "GP1", "Qty1", "DeltaGP"]
-CHECKS = ["GPGap", "SourceGap", "RevenueMatch", "CostMatch", "GPMatch", "QtyMatch", "FactRows", "CompleteRows"]
+CHECKS = ["RevenueMatch", "CostMatch", "GPMatch", "QtyMatch", "FactRows", "CompleteRows"]
 DAY = ["Revenue", "Cost", "GP", "Qty", "FactRows", "CompleteRows"]
 
 
@@ -27,7 +27,7 @@ def fixture():
     # +27 total = -80 exit, -20 matched decline, +7 matched growth, +120 entry.
     # A nets to -73, B is absent from the comparable-only ranking.
     total = table(WEEK + [name + w for w in "01" for name in CHECKS],
-                  [[830, 520, 310, 9, 1360, 1023, 337, 11, 27, *([0, 0, 1, 1, 1, 1, 9, 9] * 2)]])
+                  [[830, 520, 310, 9, 1360, 1023, 337, 11, 27, *([1, 1, 1, 1, 9, 9] * 2)]])
     macro = table(["МАКРО код", *WEEK], [
         ["A", 800, 510, 290, 8, 1050, 833, 217, 7, -73],
         ["B", None, None, None, None, 300, 180, 120, 3, None],
@@ -101,31 +101,50 @@ class Pilot(unittest.TestCase):
         self.assertFalse(unknown["found"])
         self.assertNotIn("rows", json.dumps(r))
 
-    def test_gp_mismatch_checks_both_weeks_before_stopping_at_q6a(self):
+    def test_estimated_cost_cannot_change_reported_gp_or_coverage(self):
+        baseline = self.run_case(fixture())
         data = fixture()
-        set_total(data, Revenue0=830.0, Cost0="520,0000", GP0="328,2500", GPGap0=-18.25, SourceGap0="-18,2500",
-                  Revenue1=1360.0, Cost1="1023,0000", GP1="313,5000", GPGap1=23.5, GPMatch1=0, DeltaGP="-14,7500")
-        with patch.object(weekly.p1, "financial") as financial:
-            r = self.run_case(data)
-            financial.assert_not_called()
-        self.assertEqual(self.calls, ["Q6a"])
-        self.assertEqual(r["status"], "BLOCKED")
-        self.assertEqual(r["row_counts"], {"Q6a": 1})
-        self.assertIn("Revenue", r["reason"])
-        self.assertNotIn("детализация", r["reason"])
-        a, b = r["gp_checks"]
-        self.assertEqual(a, dict(period=["2026-12-25", "2026-12-31"], python="negative", ssas="negative",
-                                 gap_matches=True, source="negative", measure_mismatches=[], complete=True, ok=False))
-        self.assertEqual(b, dict(period=["2027-01-01", "2027-01-07"], python="positive", ssas="positive",
-                                 gap_matches=True, source="ok", measure_mismatches=["GP"], complete=True, ok=False))
-        for value in ("18.25", "23.5", "328,25", "313,5", "830", "totals", "checked_facts"):
-            self.assertNotIn(value, str(r))
+        # Change only the monthly estimate for one offer in week 1.
+        # Revenue minus estimated cost drops from 310 to 187; reported GP rises to 337.
+        set_total(data, Cost1="1173,0000", GP1="337,0000", DeltaGP="27,0000")
+        data["Q6b"]["rows"][0][10] = "983,0000"
+        data["days"]["rows"][7][6] = "459,0000"
+        data["items"]["rows"][9][8] = "269,0000"
+        r = self.run_case(data)
+        self.assertEqual(r["status"], "PRELIMINARY", r)
+        self.assertEqual(self.calls, ["Q6a", "Q6b", "days", "items"])
+        self.assertEqual(r["totals"], baseline["totals"] | {"cost": (520, 1173)})
+        for key in ("macro", "offers", "details", "flags", "checked_facts"):
+            self.assertEqual(r[key], baseline[key])
+        self.assertEqual(r["totals"]["delta_gp"], 27)
+        self.assertIn("условн", " ".join(r["limits"]))
+        data["items"]["rows"][9][8] = 119
+        self.assertEqual(self.run_case(data)["step"], "items")
 
-    def test_one_week_only_transport_mismatch_or_incomplete_source(self):
+    def test_p1_checks_the_reported_gp_even_when_estimated_margin_rises(self):
+        offer = dict(key="A", sku="A", channel="CL", rev=[100, 120], cost=[60, 55], gp=[38, 29], qty=[2, 3])
+        r = weekly.p1.financial("CL", [38, 29], [offer])
+        self.assertEqual(r["flags"], ["A02", "A03"])
+        self.assertEqual(r["delta"], -9)
+        self.assertTrue(r["checked_facts"])
+        with self.assertRaises(ValueError):
+            weekly.p1.checked_facts([38, 29], [offer | {"gp": [39, 30]}], r)
+        for invalid in [{"gp": [38, 30]}, {"cost": [60, None]}, {"rev": [100, None]}]:
+            with self.assertRaises(ValueError):
+                weekly.p1.financial("CL", [38, 29], [offer | invalid])
+
+    def test_api_delta_at_half_cent_is_checked_as_decimal(self):
+        for value, delta in [("99,9950", "-0,0050"), ("100,0050", "0,0050")]:
+            data = fixture()
+            set_total(data, GP0="100,0000", GP1=value, DeltaGP=delta)
+            # The totals intentionally differ from the unchanged macro control.
+            self.assertEqual(self.run_case(data)["step"], "Q6b")
+            self.assertEqual(self.calls, ["Q6a", "Q6b"])
+
+    def test_one_week_only_measure_mismatch_or_incomplete_source(self):
         for key, value, field, expected in [
-                ("Cost1", "1027,2500", "python", "negative"),
-                ("GPGap1", "4,2500", "ssas", "positive"),
-                ("SourceGap1", -2, "source", "negative"),
+                ("CostMatch1", 0, "measure_mismatches", ["Cost"]),
+                ("GPMatch1", 0, "measure_mismatches", ["GP"]),
                 ("RevenueMatch1", 0, "measure_mismatches", ["Revenue"]),
                 ("QtyMatch1", 0, "measure_mismatches", ["Qty"]),
                 ("CompleteRows1", 8, "complete", False)]:
@@ -139,7 +158,6 @@ class Pilot(unittest.TestCase):
                 self.assertTrue(a["ok"])
                 self.assertFalse(b["ok"])
                 self.assertEqual(b[field], expected)
-                self.assertEqual(b["gap_matches"], key not in ("Cost1", "GPGap1"))
                 self.assertIn("2027-01-01", r["reason"])
                 self.assertNotIn("2026-12-25", r["reason"])
 
@@ -156,7 +174,7 @@ class Pilot(unittest.TestCase):
         data["Q6a"]["row_count"] = 2
         self.assertEqual(self.run_case(data)["gp_checks"], [])
         self.assertEqual(self.calls, ["Q6a"])
-        for name, value in [("GPGap0", None), ("SourceGap1", "PRIVATE_VALUE"), ("GPMatch0", True),
+        for name, value in [("GPMatch0", None), ("RevenueMatch1", "PRIVATE_VALUE"), ("GPMatch0", True),
                             ("CostMatch0", 2), ("FactRows0", 0), ("CompleteRows1", -1)]:
             data = fixture()
             set_total(data, **{name: value})
@@ -164,15 +182,13 @@ class Pilot(unittest.TestCase):
             self.assertEqual(r["status"], "BLOCKED")
             self.assertEqual(self.calls, ["Q6a"])
             self.assertNotIn("PRIVATE_VALUE", str(r))
-        data = fixture()
         for sign in (-1, 1):
-            set_total(data, GPGap0=sign*.01, SourceGap0=sign*.01)
+            data = fixture()
+            set_total(data, Cost0=520+sign*.01)
             self.assertEqual(self.run_case(data)["status"], "PRELIMINARY")
-            set_total(data, GPGap0=sign*.010001)
+            set_total(data, Cost0=520+sign*.010001)
             self.assertEqual(self.run_case(data)["status"], "BLOCKED")
-        data = fixture()
-        set_total(data, GP0=313, GPGap0=-12)
-        self.assertFalse(self.run_case(data)["gp_checks"][0]["gap_matches"])
+            self.assertEqual(self.calls, ["Q6a", "Q6b"])
 
     def test_invalid_match_flag_keeps_other_week_and_does_not_claim_discrepancy(self):
         data = fixture()
@@ -418,6 +434,10 @@ class Pilot(unittest.TestCase):
         cov = weekly.p1.coverage([dict(key=k, gp=[a[2], b[2]]) for k, (a, b) in pairs.items()], [8, 7])
         with self.assertRaises(weekly.Block):
             weekly.ranked(pairs, cov)
+        offers = [dict(key=k, sku=k, channel="CL", rev=[2, 2], cost=[1, 1], gp=[a[2], b[2]])
+                  for k, (a, b) in pairs.items()]
+        with self.assertRaisesRegex(ValueError, "покрытие"):
+            weekly.p1.financial("CL", [8, 7], offers)
 
 
 if __name__ == "__main__":

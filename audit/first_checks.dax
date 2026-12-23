@@ -36,10 +36,9 @@ SUMMARIZECOLUMNS(
     "Revenue", [Оборот факт API, руб],
     "Cost", [Себестоимость факт API, руб],
     "GP", [Прибыль валовая факт API, руб],
-    "GPCheck", VAR R = [Оборот факт API, руб]
-               VAR C = [Себестоимость факт API, руб]
-               VAR P = [Прибыль валовая факт API, руб]
-               RETURN IF(NOT(ISBLANK(R) || ISBLANK(C) || ISBLANK(P)), P - R + C),
+    "GPCheck", VAR P = [Прибыль валовая факт API, руб]
+               VAR RecordedGP = CALCULATE(SUM('Продажи'[profit_amount]), KEEPFILTERS('Продажи'[order_type] = "Учтенный"))
+               RETURN IF(NOT(ISBLANK(P) || ISBLANK(RecordedGP)), P - RecordedGP),
     "RevenuePlan", [Оборот план, руб],
     "GPPlan", [Прибыль валовая план, руб],
     "RevenueRatio", [Оборот ВП, %],
@@ -133,7 +132,7 @@ SUMMARIZECOLUMNS(
 // Q6a. Контрольный итог одного кабинета CL / YD / DBS за две недели.
 // В обоих блоках Q6 замени <Кабинет> точным значением из задания. Запускай блоки отдельно.
 // ROW возвращает строку даже при пустом срезе. Проверь четыре поля отбора и обе недели.
-// GPGap и SourceGap: оборот − себестоимость − ВП по мерам и суммам учтённых операций.
+// GP-01: оборот и ВП — прямые меры. Себестоимость оценочная, не используется для вычисления ВП.
 // Match = 1 при совпадении меры и суммы столбца. BLANK не означает совпадения.
 EVALUATE
 VAR BaseWeek = DATESBETWEEN('Календарь'[Дата], DATE(2026, 12, 7), DATE(2026, 12, 13))
@@ -171,8 +170,6 @@ CALCULATETABLE(
         "GP1", ReportGP,
         "Qty1", ReportQty,
         "DeltaGP", IF(NOT(ISBLANK(BaseGP) || ISBLANK(ReportGP)), ReportGP - BaseGP),
-        "GPGap0", IF(NOT(ISBLANK(BaseRevenue) || ISBLANK(BaseCost) || ISBLANK(BaseGP)), BaseRevenue - BaseCost - BaseGP),
-        "SourceGap0", IF(NOT(ISBLANK(BaseRawRevenue) || ISBLANK(BaseRawCost) || ISBLANK(BaseRawGP)), BaseRawRevenue - BaseRawCost - BaseRawGP),
         "RevenueMatch0", IF(NOT(ISBLANK(BaseRevenue) || ISBLANK(BaseRawRevenue)), IF(ABS(BaseRevenue - BaseRawRevenue) <= 0.01, 1, 0)),
         "CostMatch0", IF(NOT(ISBLANK(BaseCost) || ISBLANK(BaseRawCost)), IF(ABS(BaseCost - BaseRawCost) <= 0.01, 1, 0)),
         "GPMatch0", IF(NOT(ISBLANK(BaseGP) || ISBLANK(BaseRawGP)), IF(ABS(BaseGP - BaseRawGP) <= 0.01, 1, 0)),
@@ -187,8 +184,6 @@ CALCULATETABLE(
             KEEPFILTERS(NOT(ISBLANK('Продажи'[profit_amount]))),
             KEEPFILTERS(NOT(ISBLANK('Продажи'[sales_qty])))
         ),
-        "GPGap1", IF(NOT(ISBLANK(ReportRevenue) || ISBLANK(ReportCost) || ISBLANK(ReportGP)), ReportRevenue - ReportCost - ReportGP),
-        "SourceGap1", IF(NOT(ISBLANK(ReportRawRevenue) || ISBLANK(ReportRawCost) || ISBLANK(ReportRawGP)), ReportRawRevenue - ReportRawCost - ReportRawGP),
         "RevenueMatch1", IF(NOT(ISBLANK(ReportRevenue) || ISBLANK(ReportRawRevenue)), IF(ABS(ReportRevenue - ReportRawRevenue) <= 0.01, 1, 0)),
         "CostMatch1", IF(NOT(ISBLANK(ReportCost) || ISBLANK(ReportRawCost)), IF(ABS(ReportCost - ReportRawCost) <= 0.01, 1, 0)),
         "GPMatch1", IF(NOT(ISBLANK(ReportGP) || ISBLANK(ReportRawGP)), IF(ABS(ReportGP - ReportRawGP) <= 0.01, 1, 0)),

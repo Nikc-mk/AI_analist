@@ -40,7 +40,7 @@ WEEK_FIELDS = tuple(k + w for w in "01" for k in MEASURES) + ("DeltaGP",)
 COUNTS = ("FactRows", "CompleteRows")
 DAY_FIELDS = (*MEASURES, *COUNTS)
 MATCHES = tuple(key + "Match" for key in SOURCE_COLUMNS)
-TOTAL_FIELDS = WEEK_FIELDS + tuple(k + w for w in "01" for k in ("GPGap", "SourceGap", *MATCHES, *COUNTS))
+TOTAL_FIELDS = WEEK_FIELDS + tuple(k + w for w in "01" for k in (*MATCHES, *COUNTS))
 FIELDS = {"Q6a": TOTAL_FIELDS, "Q6b": WEEK_FIELDS, "days": DAY_FIELDS, "items": DAY_FIELDS}
 INTEGER_FIELDS = {*COUNTS, *(k + w for w in "01" for k in (*COUNTS, *MATCHES))}
 
@@ -103,14 +103,8 @@ def normalize_facts(rows, step, formats):
         raise Block("Срез совпал. Недопустимый факт: " + ", ".join(sorted(errors)))
 
 
-def gap_status(gap):
-    if abs(gap) <= MONEY_TOLERANCE:
-        return "ok"
-    return "negative" if gap < 0 else "positive"
-
-
 def cabinet_checks(row, days):
-    """Return only dates, signs and checks. Evaluate both periods of the same Q6a row."""
+    """Each API measure is checked against its own source column, including estimated cost."""
     checks = []
     for w in "01":
         i = 7 * int(w)
@@ -119,16 +113,10 @@ def cabinet_checks(row, days):
         if invalid:
             checks.append(dict(period=period, ok=False, invalid_fields=invalid))
             continue
-        local = money_gap(row["Revenue" + w], row["Cost" + w], row["GP" + w])
-        server = Decimal(str(row["GPGap" + w]))
-        source = Decimal(str(row["SourceGap" + w]))
         mismatches = [key for key in SOURCE_COLUMNS if not row[key + "Match" + w]]
         complete = row["FactRows" + w] > 0 and row["CompleteRows" + w] == row["FactRows" + w]
-        agrees = abs(local - server) <= MONEY_TOLERANCE
-        python, ssas, recorded = map(gap_status, (local, server, source))
-        ok = agrees and python == ssas == recorded == "ok" and not mismatches and complete
-        checks.append(dict(period=period, python=python, ssas=ssas, gap_matches=agrees, source=recorded,
-                           measure_mismatches=mismatches, complete=complete, ok=ok))
+        checks.append(dict(period=period, measure_mismatches=mismatches, complete=complete,
+                           ok=complete and not mismatches))
     return checks
 
 
@@ -136,9 +124,6 @@ def metrics(row, suffix=""):
     values = tuple(row[name + suffix] for name in MEASURES)
     if suffix and all(x is None for x in values):
         return None
-    revenue, cost, gp, qty = values
-    check(gap_status(money_gap(revenue, cost, gp)) == "ok",
-          f"Невязка формулы Revenue{suffix} − Cost{suffix} − GP{suffix} в одной строке")
     return values
 
 
@@ -199,8 +184,8 @@ def weekly_rows(rows, total=False):
         if None in pair:
             check(not total and any(pair) and delta is None, "Пустая неделя или неверный DeltaGP")
         else:
-            check(gap_status(money_gap(pair[1][2], pair[0][2], delta)) == "ok", "Невязка GP1 − GP0 − DeltaGP")
-            check(round(delta, 2) == p1.change([pair[0][2], pair[1][2]]), "DeltaGP расходится после округления")
+            check(abs(money_gap(pair[1][2], pair[0][2], delta)) <= MONEY_TOLERANCE, "Невязка GP1 − GP0 − DeltaGP")
+            check(p1.change([0, delta]) == p1.change([pair[0][2], pair[1][2]]), "DeltaGP расходится после округления")
             deltas[code] = delta
         pairs[code] = pair
     return pairs, deltas
@@ -302,11 +287,11 @@ def totals(pair):
 
 
 def contribution(pair):
-    return (pair[1][2] if pair[1] else 0) - (pair[0][2] if pair[0] else 0)
+    return float(money_gap(pair[1][2] if pair[1] else 0, pair[0][2] if pair[0] else 0))
 
 
 def position(key, pair):
-    return dict(key=key, delta_gp=round(contribution(pair), 2),
+    return dict(key=key, delta_gp=p1.change([v[2] if v else 0 for v in pair]),
                 gp=[v[2] if v else None for v in pair], qty=[v[3] if v else None for v in pair])
 
 
@@ -325,9 +310,10 @@ def ranked(pairs, coverage):
     for w, label in enumerate(("only_current", "only_base")):
         single = [contribution(v) for v in pairs.values() if v[w] is None]
         result[label] = dict(count=len(single), delta_gp=round(fsum(single), 2))
+    moves = {k:p1.change([v[2] if v else 0 for v in pair]) for k, pair in pairs.items()}
     for sign, label in [(-1, "loss_leaders"), (1, "gain_leaders")]:
-        keys = sorted((k for k in pairs if sign * round(contribution(pairs[k]), 2) > 0),
-                      key=lambda k: (-sign * round(contribution(pairs[k]), 2), k or ""))
+        keys = sorted((k for k in pairs if sign * moves[k] > 0),
+                      key=lambda k: (-sign * moves[k], k or ""))
         result[label] = [position(k, pairs[k]) for k in keys[:3]]
     return result
 
@@ -397,7 +383,7 @@ def investigate(request, fetch):
                 check(len(rows) == 1, "Ожидался один итог кабинета")
                 gp_checks = cabinet_checks(rows[0], days)
                 failed = ["…".join(c["period"]) for c in gp_checks if not c["ok"]]
-                check(not failed, "Не прошёл контроль итога кабинета (Revenue − Cost − GP, меры и полнота "
+                check(not failed, "Не прошёл контроль итога кабинета (меры и полнота "
                       "операций): " + ", ".join(failed) + ". См. gp_checks.")
                 totals_by_key, _ = weekly_rows(rows, total=True)
                 total = totals_by_key[None]
@@ -416,7 +402,7 @@ def investigate(request, fetch):
         result = summary(scope, days, total, macros, offers, observed, groups, inspect, deltas)
         result.update(rules=rules, row_counts=counts, numeric_formats=formats, gp_checks=gp_checks,
                       version_checked=None not in versions,
-                      limits=["Только сверка загруженного факта, закрытие и допуск не подтверждены.",
+                      limits=["Только сверка загруженного факта, закрытие и допуск не подтверждены.", p1.API_COST_NOTE,
                               "Нет данных ТМЗ. Нет плана, локальных ДРР и выкупаемости кабинета.",
                               "МАКРО и предложения не складывать. До 3 лидеров каждого знака, покрытие по полному составу.",
                               "null в паре позиции — нет учтённых операций. Это не доказательство причины."])

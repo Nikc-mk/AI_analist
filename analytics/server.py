@@ -138,11 +138,7 @@ def daily_rows(payload, start, end, filters, plan=False):
         missing = set(schemes)-{s for s,_ in members}
         if missing:
             raise ValueError("Неполный ряд: отсутствуют схемы работы "+", ".join(sorted(missing)))
-    frame = pl.DataFrame(clean)
-    error = (frame["rev"]-frame["cost"]-frame["gp"]).abs().max()
-    if error>0.010001:
-        raise ValueError(f"ВП не сходится с оборотом минус себестоимость. Макс. невязка {error:.2f} ₽")
-    return frame
+    return pl.DataFrame(clean)
 
 
 def rollup(frame):
@@ -159,6 +155,12 @@ def by_scheme(frame, plan=False):
             for s in sorted(set(frame["scheme"]))}
 
 
+def weekly_totals(frame):
+    """Keep source precision for the factor bridge and round only for display."""
+    return {period:{k:math.fsum(week[k]) for k in FIELDS}
+            for period,week in (("previous",frame[-14:-7]),("current",frame[-7:]))}
+
+
 def summary(frame, plan=False):
     def total(f):
         return {k:round(f[k].sum(),2) for k in FIELDS}
@@ -170,21 +172,21 @@ def summary(frame, plan=False):
             facts["gap_"+k] = round(target-facts[k],2)
             facts["completion_pct_"+k] = round(100*facts[k]/target,2) if target>0 else None
         return facts
-    before, after = total(frame[-14:-7]),total(frame[-7:])
-    return {"previous":before,"current":after,
-            "delta":{k:round(after[k]-before[k],2) for k in FIELDS}}
+    weeks = weekly_totals(frame)
+    result = {period:{k:round(v,2) for k,v in values.items()} for period,values in weeks.items()}
+    result["delta"] = {k:p1.change([weeks["previous"][k],weeks["current"][k]]) for k in FIELDS}
+    return result
 
 
 def factors(totals):
-    """Single comparable item only, after validating how returns are recognised."""
-    a,b = [{k:Decimal(str(v)) for k,v in totals[key].items()} for key in ("previous","current")]
+    """Quantity and reported GP per unit for one comparable item. No cost attribution."""
+    a,b = [{k:Decimal(str(totals[key][k])) for k in ("qty","gp")} for key in ("previous","current")]
     q0,q1 = a["qty"],b["qty"]
     if min(q0,q1)<=0:
         return {"status":"Нет положительных количеств в обоих периодах"}
-    volume = (q1-q0)*(a["rev"]-a["cost"])/q0
-    price = b["rev"]-q1*a["rev"]/q0
-    cost = q1*a["cost"]/q0-b["cost"]
-    out = {k:round(v,2) for k,v in dict(volume=volume,price=price,cost=cost).items()}
+    volume = (q1-q0)*a["gp"]/q0
+    unit_gp = b["gp"]-q1*a["gp"]/q0
+    out = dict(volume=round(volume,2),unit_gp=round(unit_gp,2))
     out["residual"] = b["gp"]-a["gp"]-sum(out.values())
     return {k:float(v) for k,v in out.items()}
 
@@ -207,7 +209,7 @@ def diagnostics(frame):
     if spread>1e-6:
         z = (adjusted-adjusted.mean())/spread
         cuts = rpt.Pelt(model="l2",min_size=7,jump=1).fit(z).predict(pen=3*math.log(len(y)))[:-1]
-    changes = frame.select("gp","qty","rev","cost").to_numpy()
+    changes = frame.select("gp","qty","rev").to_numpy()
     diff = changes[7:]-changes[:-7]
     anomalies = []
     if np.any(np.ptp(diff,axis=0)>1e-6):
@@ -219,15 +221,18 @@ def diagnostics(frame):
             "unusual_weekly_changes":anomalies,"note":"Сигналы для проверки, не доказательство причин."}
 
 
-def report(data,start,end,filters,plan,stats):
+def report(data,start,end,filters,plan,stats,include_factors=False):
     checked = daily_rows(data,start,end,filters,plan)
     frame = rollup(checked)
     result = {"from":str(start),"to":str(end),"rows":frame.height,
-              "gp_check":"ok","totals":summary(frame,plan),"by_scheme":by_scheme(checked,plan)}
+              "gp_check":"api_measure","cost_note":p1.API_COST_NOTE,
+              "totals":summary(frame,plan),"by_scheme":by_scheme(checked,plan)}
     if plan:
         result["plan_grain"] = [*(DIMS[k] for k in PLAN_KEYS),DAY]
     if stats:
         result["signals"] = diagnostics(frame)
+    if include_factors and not plan:
+        result["factors_rub"] = factors(weekly_totals(frame))
     return result
 
 
@@ -268,7 +273,7 @@ def matched_offers(payload, filters, controls):
             or extra not in (set(),set(SIGNALS),set(SIGNALS)|{"refunds"})):
         raise ValueError("Неполная или неожиданная детализация")
     days = {d:i for i,d in enumerate(sorted(set(controls["day"])))}
-    checks = {(r["day"],r["scheme"]):{k:r[k] for k in FIELDS} for r in controls.to_dicts()}
+    checks = {(r["day"],r["scheme"]):{k:Decimal(str(r[k])) for k in FIELDS} for r in controls.to_dicts()}
     offers = {}
     seen = set()
     for raw in payload["rows"]:
@@ -286,13 +291,12 @@ def matched_offers(payload, filters, controls):
         seen.add((day,scheme,item,cab))
         if any(type(r[k]) not in (int,float) or not math.isfinite(r[k]) for k in (*FIELDS,*extra)):
             raise ValueError("BLANK в детализации")
-        if abs(r["rev"]-r["cost"]-r["gp"]) > .010001:
-            raise ValueError("ВП позиции не сходится")
         entry = offers.setdefault((scheme,item,cab),dict(key=f"{scheme} / {item} / {cab}",sku=item,cab=cab,
-            channel=filters["channel"],market=filters["market"],scheme=scheme,**{k:[0,0] for k in FIELDS}))
+            channel=filters["channel"],market=filters["market"],scheme=scheme,**{k:[Decimal(0),Decimal(0)] for k in FIELDS}))
         for k in FIELDS:
-            entry[k][day//7] += r[k]
-            checks[d,scheme][k] -= r[k]
+            value = Decimal(str(r[k]))
+            entry[k][day//7] += value
+            checks[d,scheme][k] -= value
         for k in extra:
             pair = entry.setdefault(k,[0,0])
             if k in ("stock","transit"):
@@ -304,8 +308,21 @@ def matched_offers(payload, filters, controls):
             entry.setdefault("empty",[0,0])[day//7] += r["stock"]==0
     if not offers or len(seen) != len(days)*len(offers):
         raise ValueError("Нет ежедневных значений для части позиций; отсутствие строки не ноль")
-    if any(abs(v) > .010001 for row in checks.values() for v in row.values()):
+    def mismatch(row):
+        return any(abs(v) > (0 if k=="qty" else Decimal("0.01")) for k,v in row.items())
+    if any(mismatch(row) for row in checks.values()):
         raise ValueError("Детализация не совпадает с дневным контролем")
+    weekly_errors = {}
+    for (d,scheme),row in checks.items():
+        for scope in (scheme,None):
+            part = weekly_errors.setdefault((days[d]//7,scope),dict.fromkeys(FIELDS,0))
+            for k,v in row.items():
+                part[k] += v
+    if any(mismatch(row) for row in weekly_errors.values()):
+        raise ValueError("Детализация не совпадает с итогом недели")
+    for offer in offers.values():
+        for k in FIELDS:
+            offer[k] = list(map(float,offer[k]))
     return [offers[key] for key in sorted(offers)]
 
 
@@ -365,8 +382,10 @@ class Analytics(FastMCP):
         mtd = bridge(totals)
         scheme_plans = {s:bridge(t) for s,t in by_scheme(planned,True).items()}
         offers = matched_offers(split,filters,controls)
-        result = p1.financial(filters["channel"],[weekly[k]["gp"] for k in ("previous","current")],
+        result = p1.financial(filters["channel"],[t["gp"] for t in weekly_totals(current).values()],
                               offers,mtd,[year[k]["gp"] for k in ("previous","current")],scheme_plans)
+        if ("A03" in result["flags"]) != (weekly["delta"]["gp"] < 0 and weekly["delta"]["rev"] > 0):
+            raise ValueError("Знак динамики P1 расходится с недельным контролем")
         result["priority"] = p1.priority(result)
         result["limits"] = ["Недоступные признаки: "+", ".join(result["unavailable"])]
         if confirmed and validated:
@@ -376,11 +395,12 @@ class Analytics(FastMCP):
                 parts = factors({label:{k:r[k][i] for k in FIELDS}
                                  for i,label in enumerate(("previous","current"))})
                 entry["factors"] = parts
-                if parts.get("price",0) < 0 or parts.get("cost",0) < 0:
-                    entry["scenario"] = p1.scenario(*r["qty"],*r["gp"],r["cost"][1])
+                if parts.get("unit_gp",0) < 0:
+                    entry["scenario"] = p1.scenario(*r["qty"],*r["gp"])
         else:
             result["limits"].append("Не подтверждена датировка возвратов: только денежные вклады")
-        return dict(totals=weekly,by_scheme=by_scheme(controls),rows=14,gp_check="ok",p1=result,mtd_from=str(first),
+        return dict(totals=weekly,by_scheme=by_scheme(controls),rows=14,gp_check="api_reconciled",
+                    cost_note=p1.API_COST_NOTE,p1=result,mtd_from=str(first),
                     plan_grain=[*(DIMS[k] for k in PLAN_KEYS),DAY],
                     **{"from":str(start),"to":str(end)})
 
@@ -405,9 +425,8 @@ class Analytics(FastMCP):
                         **await self.portfolio(end,filters))
         start = end.replace(day=1) if plan else end-timedelta(days=83 if mode=="trend" else 13)
         data, returns_validated = await self.read_checked(start,end,filters,plan)
-        answer = report(data,start,end,filters,plan,mode=="trend")
-        if not plan and item and cabinet and returns_validated:
-            answer["factors_rub"] = factors(answer["totals"])
+        answer = report(data,start,end,filters,plan,mode=="trend",
+                        include_factors=bool(item and cabinet and returns_validated))
         return {"environment":self.environment,"source":source,
                 "mode":mode,"filters":filters,**answer}
 

@@ -82,9 +82,6 @@ def queries(scope, days):
             totals.append(f'"{key}{w}", {prefix}{key}')
         for key, column in SOURCE_COLUMNS.items():
             variables.append(f"VAR {prefix}Raw{key} = CALCULATE(SUM('Продажи'[{column}]), {week}, {counted})")
-        for alias, stem in [("GPGap", prefix), ("SourceGap", prefix + "Raw")]:
-            names = [stem + key for key in ("Revenue", "Cost", "GP")]
-            checks.append(f'"{alias}{w}", ' + guarded(names, " - ".join(names)))
         for key in SOURCE_COLUMNS:
             measure, raw = prefix + key, prefix + "Raw" + key
             tolerance = 0 if key == "Qty" else MONEY_TOLERANCE

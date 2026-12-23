@@ -49,7 +49,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                        lambda x:x["rows"][1].__setitem__(0,x["rows"][0][0]),
                        lambda x:x["rows"][0].__setitem__(1,"ЕКОМ"),
                        lambda x:x["rows"][0].__setitem__(4,None),
-                       lambda x:x["rows"][0].__setitem__(4,31),
+                       lambda x:x["rows"][0].__setitem__(3,None),
                        lambda x:x["rows"][0].__setitem__(6,"OZON"),
                        lambda x:x["rows"][0].__setitem__(7,"P5"),
                        lambda x:x["rows"][0].__setitem__(8,None),
@@ -124,10 +124,67 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((totals["completion_pct_gp"],totals["completion_pct_rev"]),(70,93.33))
 
     def test_factor_bridge(self):
-        a = dict(qty=10,rev=100,cost=60,gp=40)
-        b = dict(qty=12,rev=132,cost=84,gp=48)
+        a = dict(qty=10,rev=100,cost=75,gp=40)
+        b = dict(qty=12,rev=132,cost=80,gp=36)
         self.assertEqual(server.factors(dict(previous=a,current=b)),
-                         dict(volume=8,price=12,cost=-12,residual=0))
+                         dict(volume=8,unit_gp=-12,residual=0))
+        self.assertEqual(server.p1.scenario(12,12,1.12,.48)["required_units"],28)
+
+    async def test_unit_gp_uses_unrounded_totals(self):
+        data = fixture()
+        data["columns"] = FACT_COLUMNS
+        data["rows"] = [row[:-2] for row in data["rows"]]
+        for i,row in enumerate(data["rows"]):
+            row[4:6] = [1,1] if i<7 else [11,11]
+        data["rows"][0][4] = 1.004
+        data["rows"][7][4] = 11.044
+        service = server.Analytics("PROD")
+        with patch.object(service.adapter,"daily",return_value=(data,True)):
+            r = await service.investigate(str(END),**SCOPE,item="T1",cabinet="Cab")
+        self.assertEqual(r["factors_rub"],dict(volume=70.04,unit_gp=0,residual=0))
+
+    async def test_api_profit_not_implied_by_cost_in_all_production_paths(self):
+        async def daily(start,end,filters,plan,split=False):
+            extra = ["[plan_gp]","[plan_rev]"] if plan else ["[Товар_Но]","[Кабинет]"] if split else []
+            rows = []
+            for i in range((end-start).days+1):
+                day = start+timedelta(days=i)
+                # Revenue and revenue minus cost both rise. GP and GP/unit fall.
+                measures = [120,60,27,2] if (end-day).days<7 else [100,65,33,1]
+                rows.append([str(day),"CL",*measures,"WB","P4","DBS"]+
+                            ([40,140] if plan else ["T1","Cab"] if split else []))
+            return dict(columns=FACT_COLUMNS+extra,rows=rows,row_count=len(rows),truncated=False), True
+
+        service = server.Analytics("PROD")
+        with patch.object(service.adapter,"daily",side_effect=daily):
+            for mode in ("weekly","trend","mtd","p1"):
+                filters = {"item":"T1","cabinet":"Cab"} if mode in ("weekly","trend") else {}
+                result = await service.investigate(str(END),**SCOPE,**filters,mode=mode)
+                self.assertIn("условн", result["cost_note"])
+                if mode=="mtd":
+                    self.assertEqual(result["totals"]["gap_gp"],140)
+                else:
+                    self.assertEqual(result["totals"]["delta"]["gp"],-42)
+                if filters:
+                    self.assertEqual(result["factors_rub"],dict(volume=231,unit_gp=-273,residual=0))
+                if mode=="p1":
+                    p = result["p1"]
+                    self.assertIn("A03",p["flags"])
+                    self.assertTrue(p["checked_facts"])
+                    entry = p["coverage"]["positions"][0]
+                    self.assertEqual(entry["factors"],dict(volume=231,unit_gp=-273,residual=0))
+                    self.assertNotIn("required_price",entry.get("scenario",{}))
+                    self.assertNotIn("price_step",entry.get("scenario",{}))
+        controls = server.daily_rows((await daily(START,END,SCOPE,False))[0],START,END,SCOPE)
+        split = (await daily(START,END,SCOPE,False,True))[0]
+        split["rows"][1][4] += 1
+        with self.assertRaisesRegex(ValueError,"дневным контролем"):
+            server.matched_offers(split,SCOPE,controls)
+        split["rows"][1][4] -= 1
+        for row in split["rows"][7:]:
+            row[2] += .01
+        with self.assertRaisesRegex(ValueError,"недел"):
+            server.matched_offers(split,SCOPE,controls)
 
     async def test_decline_matches_across_modes(self):
         # GP falls by one ruble per day. Each day of the last week is 7 ₽ below its peer.

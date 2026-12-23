@@ -70,7 +70,11 @@ class Coverage(unittest.TestCase):
 
     def test_only_explicit_owner_definitions_are_indexed(self):
         cards = load()
-        self.assertIn("Прибыль валовая факт API, руб", cards["GP-01"].defines)
+        self.assertTrue({"Прибыль валовая факт API, руб", "Оборот факт API, руб",
+                         "Себестоимость факт API, руб"} <= set(cards["GP-01"].defines))
+        for channel, market, scheme in [("CL", "YD", "DBS"), ("ЕКОМ", "WB", "FBO")]:
+            for topic in ("sales", "profit", "planning"):
+                self.assertIn(cards["GP-01"], select(cards, channel, market, [topic], scheme))
         self.assertFalse(cards["DAX-001"].defines)
         self.assertFalse(cards["ADS-01"].defines)
 
