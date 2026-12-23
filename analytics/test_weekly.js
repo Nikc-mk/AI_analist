@@ -10,7 +10,7 @@ const [request, tables] = JSON.parse(execFileSync("python3", ["-B", "-E", "-s", 
   "import json; from analytics.test_weekly import REQUEST,fixture; print(json.dumps([REQUEST, fixture()]))",
 ], { cwd: root, encoding: "utf8" }))
 
-function fixture() {
+function fixture(options = {}) {
   const controller = new AbortController()
   const updates = [], actions = [], calls = []
   const context = { agent: "build", signal: controller.signal, progress: async event => updates.push(event) }
@@ -26,7 +26,7 @@ function fixture() {
     },
   }
   const authorize = async (action, resources) => actions.push([action, resources])
-  const run = (check = authorize) => weeklyProfit(root, request, context, source, check)
+  const run = (check = authorize) => weeklyProfit(root, { ...request, ...options }, context, source, check)
   return { run, context, actions, calls, source, controller, updates }
 }
 
@@ -43,12 +43,47 @@ test("registered executor → isolated Python → only checked summary and stage
   expect(result.macro.profiles_checked).toBe(result.row_counts.Q6b)
   expect(result.macro.profiles.find(p => p.key === "B").presence.only_current.gp_growth_contribution_pp).toBeNull()
   expect(result.macro.profile_remainder.count).toBe(0)
+  expect(result.item_profiles.profiles.find(p => p.key === "old").gp).toEqual([80, null])
   expect(result.audit.map(x => x.step)).toEqual(["Q6a", "Q6b", "days", "items"])
   expect(calls.map(x => x.max_rows)).toEqual([2, 1000, 15, 10000])
   expect(actions.filter(([action]) => action === "ssas_execute_query")).toHaveLength(4)
   expect(actions.find(([action]) => action === "shell")[1]).toEqual(["python3 -B -E -s -S -X utf8 -m analytics.weekly"])
   expect(JSON.stringify({ result, updates })).not.toContain("PRIVATE_")
   expect(JSON.stringify(result)).not.toContain("EVALUATE")
+})
+
+test("percent_only returns facts without amounts and preserves the four SSAS inputs", async () => {
+  const standard = fixture()
+  await standard.run()
+  const { run, calls, actions } = fixture({ output_mode: "percent_only", inspect_items: ["new", "missing"] })
+  const result = await run()
+  expect(result.status).toBe("PRELIMINARY")
+  expect(result.output_mode).toBe("percent_only")
+  expect(result.checked_facts_count).toBe(2)
+  expect(result.item_profiles.missing).toEqual(["missing"])
+  expect(result.item_profiles.profiles[0].reasons).toContain("requested")
+  expect(result.item_profiles.profiles[0].presence).toBe("only_current")
+  expect(result.macro.largest_comparable_abs.delta_gp_sign).toBe(-1)
+  expect(JSON.stringify(result)).not.toMatch(/"(gp|revenue|cost|delta_gp|macro_declines|macro_offsets|checked_facts|unit_gp|current_gp)":/)
+  expect(calls).toEqual(standard.calls)
+  expect(actions.find(([action]) => action === "read")[1]).toContain("analytics/weekly_output.py")
+})
+
+test("percent_only suppresses discrepancy values on a blocked reconciliation", async () => {
+  const { run, source } = fixture({ output_mode: "percent_only" })
+  const original = source.execute
+  source.execute = async (...args) => {
+    const reply = await original(...args)
+    if (!args[0].query.includes("[Товар_Но]")) return reply
+    const table = JSON.parse(reply.content[0].text)
+    table.rows[0][9] += 7654321
+    return { content: JSON.stringify(table) }
+  }
+  const result = await run()
+  expect(result.status).toBe("BLOCKED")
+  expect(result.step).toBe("items")
+  expect(result.reason).toContain("GP")
+  expect(JSON.stringify(result)).not.toContain("7654321")
 })
 
 test("Q6a reports safe column types and stops before requesting any more data", async () => {
@@ -178,7 +213,7 @@ test("missing resources, linked cards and corrupt worker output fail closed", as
     await mkdir(join(dir, "knowledge"))
     await mkdir(join(dir, "analytics"))
     for (const name of ["knowledge/__init__.py", "knowledge/INDEX.md", "analytics/__init__.py",
-      "analytics/weekly.py", "analytics/weekly_dax.py", "analytics/p1.py", "analytics/scope.py"]) {
+      "analytics/weekly.py", "analytics/weekly_dax.py", "analytics/weekly_output.py", "analytics/p1.py", "analytics/scope.py"]) {
       await cp(join(root, name), join(dir, name))
     }
     const cards = join(dir, "knowledge/cards")
@@ -193,6 +228,17 @@ test("missing resources, linked cards and corrupt worker output fail closed", as
       expect(result.status).toBe("BLOCKED")
       expect(JSON.stringify(result)).not.toContain("PRIVATE_DATA")
     }
+    const stale = JSON.stringify({ result: { status: "BLOCKED", step: "items", reason: "PRIVATE_GAP" } })
+    await writeFile(join(dir, "analytics/weekly.py"), `print(${JSON.stringify(stale)})\n`)
+    const staleResult = await weeklyProfit(dir, { ...request, output_mode: "percent_only" }, context, source, async () => {})
+    expect(staleResult.status).toBe("BLOCKED")
+    expect(JSON.stringify(staleResult)).not.toContain("PRIVATE_GAP")
+    const unsafe = JSON.stringify({ result: { status: "BLOCKED", output_mode: "percent_only",
+      step: "items", reason: "Невязка GP = 7654321" } })
+    await writeFile(join(dir, "analytics/weekly.py"), `print(${JSON.stringify(unsafe)})\n`)
+    const blocked = await weeklyProfit(dir, { ...request, output_mode: "percent_only" }, context, source, async () => {})
+    expect(blocked.status).toBe("BLOCKED")
+    expect(JSON.stringify(blocked)).not.toContain("7654321")
     expect(calls).toHaveLength(0)
   } finally {
     await rm(dir, { recursive: true, force: true })

@@ -13,10 +13,17 @@ from . import p1
 from .scope import DataVersionError, check_version, valid_name
 from .weekly_dax import (DAY, DIMS, ITEM, LIMITS, MACRO, MEASURES, MONEY_TOLERANCE, SOURCE_COLUMNS,
                          parameters, queries)
+from .weekly_output import present
 
 
 class Block(Exception):
     """Only fixed messages, field names and numerical discrepancies may leave this process."""
+
+
+class Discrepancy(Block):
+    def __init__(self, field, gap):
+        self.safe_reason = f"Невязка {field}: детализация расходится с контролем"
+        super().__init__(f"Невязка {field}: детализация минус контроль = {gap:.6f}")
 
 
 def check(ok, message):
@@ -35,7 +42,7 @@ def equal(actual, expected, field):
     else:
         matches = abs(money_gap(actual, expected)) <= MONEY_TOLERANCE
     if not matches:
-        raise Block(f"Невязка {field}: детализация минус контроль = {money_gap(actual, expected):.6f}")
+        raise Discrepancy(field, money_gap(actual, expected))
 
 
 WEEK_FIELDS = tuple(k + w for w in "01" for k in MEASURES) + ("DeltaGP",)
@@ -380,13 +387,16 @@ def check_partition(parts, parent):
             check(abs(margin - 100 * (g1/r1 - g0/r0)) <= PP_TOLERANCE, "Невязка вкладов в маржу свыше 0,01 п.п.")
 
 
+def presence_key(pair):
+    check(any(v is not None for v in pair), "Предложение без операций за обе недели")
+    return "only_current" if pair[0] is None else "only_base" if pair[1] is None else "both"
+
+
 def presence(pairs, parent):
     """Partition distinct offers by observed operations, never by signs or net quantities."""
     groups = {"only_base": [], "both": [], "only_current": []}
     for pair in pairs:
-        check(any(v is not None for v in pair), "Предложение без операций за обе недели")
-        label = "only_current" if pair[0] is None else "only_base" if pair[1] is None else "both"
-        groups[label].append(pair)
+        groups[presence_key(pair)].append(pair)
     parts = {label: combined(group) for label, group in groups.items()}
     check_partition(parts.values(), parent)
     gross = flows(pairs)
@@ -485,7 +495,43 @@ def macro_profiles(macro, macros, total, coverage, observed, groups, focus):
     macro.update(profiles=profiles, profiles_checked=len(order), profile_remainder=remainder)
 
 
-def summary(scope, days, total, macros, offers, observed, groups, inspect, deltas):
+def item_profiles(observed, groups, total, macros, financial, rankings, requested):
+    """Unify factual selections by item ID. Investigation priority belongs to the model."""
+    negatives = {k: Decimal(str(b[2])) for k, (_, b) in observed.items() if b is not None and b[2] < 0}
+    check(bool(negatives) == ("A01" in financial["flags"]) and
+          negatives == {x["key"]: Decimal(str(x["gp"])) for x in financial["losses"]},
+          "Состав отрицательной ВП расходится с A01")
+    negative_gp = sum(negatives.values())
+    current_only = sum(observed[k][0] is None for k in negatives)
+    a01 = dict(count=len(negatives), only_current=current_only, both=len(negatives)-current_only,
+               current_gp=rounded(negative_gp))
+    reasons = defaultdict(set)
+    for key in negatives:
+        reasons[key].add("A01")
+    for key in requested:
+        if key in observed:
+            reasons[key].add("requested")
+    for level, ranking, coverage in rankings:
+        for entry in coverage["positions"]:
+            reasons[entry["key"]].add(level + "_p1")
+        for label in ("loss", "gain", "margin_drag"):
+            for entry in ranking[label + "_leaders"]:
+                key = entry["key"]
+                reasons[key].add(level + "_" + label)
+                entry.update(macro_key=groups[key], presence=presence_key(observed[key]), a01=key in negatives)
+
+    profiles = []
+    for key in sorted(reasons):
+        pair, code = observed[key], groups[key]
+        signs = [None if v is None else (v[2] > 0) - (v[2] < 0) for v in pair]
+        profiles.append(dict(key=key, macro_key=code, presence=presence_key(pair), gp_sign=signs,
+                             reasons=sorted(reasons[key]), a01=key in negatives,
+                             a01_share_pct=rounded(100 * negatives[key] / negative_gp) if key in negatives else None,
+                             cabinet=effects(pair, total), macro=effects(pair, macros[code]), **economics(pair)))
+    return dict(count=len(profiles), profiles=profiles, a01=a01, missing=[k for k in requested if k not in observed])
+
+
+def summary(scope, days, total, macros, offers, observed, groups, inspect, deltas, inspect_items=()):
     gp = [v[2] for v in total]
     financial = p1.financial(scope[0], gp, offers)
     check(financial["checked_facts"] and financial["checked_facts"] == p1.checked_facts(gp, offers, financial),
@@ -510,6 +556,7 @@ def summary(scope, days, total, macros, offers, observed, groups, inspect, delta
     macro_profiles(macro, macros, total, coverage, observed, groups, focus)
     offer_summary = ranked(observed, financial["coverage"], total)
     offer_summary["presence"] = presence(observed.values(), total)
+    rankings = [("cabinet", offer_summary, financial["coverage"])]
     details = []
     for code in dict.fromkeys(focus):
         if code not in macros:
@@ -518,16 +565,19 @@ def summary(scope, days, total, macros, offers, observed, groups, inspect, delta
         subset = [r for r in offers if groups[r["sku"]] == code]
         local = p1.coverage(subset, [v[2] if v else 0 for v in macros[code]])
         equal(local["offsets"] - local["declines"], contribution(macros[code]), "DeltaGP")
-        details.append(dict(**position(code, macros[code]), found=True,
-                             offers=ranked({r["sku"]: observed[r["sku"]] for r in subset}, local, macros[code])))
+        ranking = ranked({r["sku"]: observed[r["sku"]] for r in subset}, local, macros[code])
+        rankings.append(("macro", ranking, local))
+        details.append(dict(**position(code, macros[code]), found=True, offers=ranking))
+    profiles = item_profiles(observed, groups, total, macros, financial, rankings, inspect_items)
     return dict(status="PRELIMINARY", scope=dict(zip(DIMS, scope)),
                 periods=[[str(days[i]), str(days[i+6])] for i in (0, 7)], totals=totals(total),
                 flags=financial["flags"], checked_facts=financial["checked_facts"],
-                macro=macro, offers=offer_summary, details=details)
+                macro=macro, offers=offer_summary, details=details, item_profiles=profiles)
 
 
 def investigate(request, fetch):
     step = "input"
+    mode = "percent_only" if isinstance(request, dict) and request.get("output_mode") == "percent_only" else "full"
     counts = {}
     formats = {}
     gp_checks = []
@@ -568,7 +618,8 @@ def investigate(request, fetch):
             elif step == "items":
                 offers, observed, groups = detail(rows, scope, days, control, macros, total)
         step = "P1"
-        result = summary(scope, days, total, macros, offers, observed, groups, inspect, deltas)
+        result = summary(scope, days, total, macros, offers, observed, groups, inspect, deltas,
+                         request.get("inspect_items", []))
         result.update(rules=rules, row_counts=counts, numeric_formats=formats, gp_checks=gp_checks,
                       version_checked=None not in versions,
                       limits=["Только сверка загруженного факта, закрытие и допуск не подтверждены.", p1.API_COST_NOTE,
@@ -578,16 +629,24 @@ def investigate(request, fetch):
                               "МАКРО и предложения не складывать. selected — размер отбора P1; лидеров каждого знака до 3.",
                               f"Проверены все МАКРО. Показано до {PROFILE_LIMIT} профилей, остальные — profile_remainder.",
                               "Вклады в п.п.: offers.presence и профили — в кабинет, presence профиля — в сам МАКРО.",
+                              "Приоритеты расследования выбирает и обосновывает модель. Порядок товаров — по коду.",
+                              "A01 — отрицательная ВП товара за текущую неделю. Проверь возвраты, корректировки и даты.",
                               "На единицу — отношение сумм. До проверки возвратов и дат не объяснять причины.",
                               "null в паре позиции — нет учтённых операций. Это не доказательство причины."])
-        return result
+        step = "output"
+        offset = request.get("item_offset", 0)
+        check(not offset or offset < result["item_profiles"]["count"], "Нет профилей по указанному смещению")
+        return present(result, mode, offset)
+    except Discrepancy as exc:
+        reason = exc.safe_reason if mode == "percent_only" else str(exc)
     except (Block, DataVersionError) as exc:
         reason = str(exc)
     except (ValueError, KeyError, TypeError, OSError, ArithmeticError):
-        reason = {"input": "Нужны CL / YD / DBS, точный кабинет, дата YYYY-MM-DD и до трёх МАКРО.",
+        reason = {"input": "Проверьте CL / YD / DBS, кабинет, дату YYYY-MM-DD, коды, смещение и режим вывода.",
                   "knowledge": "Проверьте карточки и указатель.",
+                  "output": "Не удалось сформировать сводку в пределах лимита ответа.",
                   "P1": "Не сошлись суммы, состав или покрытие P1."}.get(step, "Проверьте формат ответа MCP.")
-    return dict(status="BLOCKED", step=step, reason=reason, row_counts=counts,
+    return dict(status="BLOCKED", output_mode=mode, step=step, reason=reason, row_counts=counts,
                 numeric_formats=formats, gp_checks=gp_checks)
 
 

@@ -12,7 +12,7 @@ export default Plugin.define({
       const source = editor.get("ssas_execute_query")
       editor.add({
         name: "weekly_profit",
-        description: "Build: предварительная сверка ВП одного кабинета CL / YD / DBS через SSAS и Python P1. Вклады в рост ВП и изменение маржи: группы товаров offers.presence и профили macro.profiles. end_date — последний день второй из двух соседних недель. inspect_macros — до трёх кодов для раскрытия внутри полного расчёта. При BLOCKED остановись.",
+        description: "Build: предварительная сверка ВП одного кабинета CL / YD / DBS через SSAS и P1. end_date — конец второй из двух соседних недель. Для приёмки без сумм обязательно output_mode=percent_only. inspect_macros и inspect_items раскрывают профили внутри полного расчёта. По item_profiles сам выбери и обоснуй приоритеты проверки. При BLOCKED остановись.",
         options: { codemode: false },
         input: {
           type: "object",
@@ -26,9 +26,22 @@ export default Plugin.define({
             scheme: { type: "string", enum: ["DBS"] },
             cabinet: { type: "string", minLength: 1, maxLength: 150 },
             end_date: { type: "string", pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+            output_mode: {
+              type: "string", enum: ["full", "percent_only"],
+              description: "percent_only исключает денежные суммы из ответа. Без параметра — full с суммами.",
+            },
             inspect_macros: {
               type: "array", maxItems: 3, uniqueItems: true,
               items: { type: "string", minLength: 1, maxLength: 150 },
+            },
+            inspect_items: {
+              type: "array", maxItems: 8, uniqueItems: true,
+              description: "Точные Товар_Но для показа, не фильтр.",
+              items: { type: "string", minLength: 1, maxLength: 150 },
+            },
+            item_offset: {
+              type: "integer", minimum: 0, maximum: 9999,
+              description: "Для отдельной сверки следующей страницы — item_profiles.next_offset. Каждый запуск получает факт заново.",
             },
           },
         },

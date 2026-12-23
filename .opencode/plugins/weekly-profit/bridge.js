@@ -7,9 +7,19 @@ const command = ["python3", "-B", "-E", "-s", "-S", "-X", "utf8", "-m", "analyti
 const stages = ["Q6a", "Q6b", "days", "items"]
 const sourceName = "ssas_execute_query"
 const files = ["knowledge/cards", "knowledge/INDEX.md", "knowledge/__init__.py",
-  "analytics/__init__.py", "analytics/scope.py", "analytics/p1.py", "analytics/weekly.py", "analytics/weekly_dax.py"]
+  "analytics/__init__.py", "analytics/scope.py", "analytics/p1.py", "analytics/weekly.py", "analytics/weekly_dax.py",
+  "analytics/weekly_output.py"]
 const summaryKeys = ["status", "scope", "periods", "totals", "flags", "checked_facts", "macro",
-  "offers", "details", "rules", "row_counts", "numeric_formats", "gp_checks", "version_checked", "limits"]
+  "offers", "details", "rules", "row_counts", "numeric_formats", "gp_checks", "version_checked", "limits",
+  "output_mode", "checked_facts_count", "item_profiles"]
+const amounts = new Set(["checked_facts", "gp", "cost", "revenue", "delta_gp", "current_gp", "unit_gp",
+  "unit_revenue", "delta_unit_gp", "delta_unit_revenue", "declines", "offsets", "covered", "remaining",
+  "macro_declines", "macro_offsets"])
+
+function hasAmounts(value) {
+  return value !== null && typeof value === "object" &&
+    Object.entries(value).some(([key, child]) => amounts.has(key) || hasAmounts(child))
+}
 
 async function cardPaths(root) {
   for (const name of files) {
@@ -44,7 +54,8 @@ function payload(reply) {
 export async function weeklyProfit(root, input, context, source, authorize) {
   if (context.agent !== "build" || typeof authorize !== "function") throw Error("weekly_profit: только Build")
   const audit = []
-  const blocked = (step, reason) => ({ status: "BLOCKED", step, reason, source: sourceName, audit })
+  const mode = input.output_mode === "percent_only" ? "percent_only" : "full"
+  const blocked = (step, reason) => ({ status: "BLOCKED", output_mode: mode, step, reason, source: sourceName, audit })
   const timeout = new AbortController()
   const timer = setTimeout(() => timeout.abort(), 180000)
   const signal = AbortSignal.any([context.signal, timeout.signal])
@@ -91,12 +102,21 @@ export async function weeklyProfit(root, input, context, source, authorize) {
       if (msg.result) {
         child.stdin.end()
         if (await wait(() => closed) !== 0) break
+        if (msg.result.output_mode !== mode || (mode === "percent_only" && hasAmounts(msg.result))) break
         if (msg.result.status === "BLOCKED") {
           const { step, reason, row_counts, numeric_formats, gp_checks } = msg.result
+          if (mode === "percent_only") {
+            if (![...stages, "P1", "output", "input", "knowledge"].includes(step)) break
+            // Do not forward arbitrary numerical diagnostics from a stale or damaged worker.
+            const safe = typeof reason === "string" && /^[\p{L} ,.:()−-]+$/u.test(reason)
+              ? reason : "Проверка не пройдена. См. этап, типы полей и результаты сверки."
+            return { ...blocked(step, safe), row_counts, numeric_formats, gp_checks }
+          }
           return { ...blocked(step, reason), row_counts, numeric_formats, gp_checks }
         }
-        if (msg.result.status !== "PRELIMINARY" || audit.length !== stages.length ||
-            !msg.result.checked_facts?.length || Object.keys(msg.result).some(key => !summaryKeys.includes(key))) break
+        const checked = mode === "percent_only" ? msg.result.checked_facts_count : msg.result.checked_facts?.length
+        if (msg.result.status !== "PRELIMINARY" || audit.length !== stages.length || !msg.result.item_profiles ||
+            !Number.isInteger(checked) || checked < 1 || Object.keys(msg.result).some(key => !summaryKeys.includes(key))) break
         return { ...msg.result, source: sourceName, audit }
       }
       const { step, query, max_rows } = msg

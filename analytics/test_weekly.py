@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from . import weekly
 from .weekly_dax import parameters, queries
+from .weekly_output import present, relative
 
 
 REQUEST = dict(channel="CL", market="YD", scheme="DBS", cabinet='Кабинет "А"',
@@ -57,6 +58,20 @@ def set_total(data, **values):
         table["rows"][0][table["columns"].index(f"[{key}]")] = value
 
 
+def negative_fixture():
+    data = fixture()
+    # One current-only loss and one continuing loss under a blank macro code.
+    set_total(data, GP1=212, DeltaGP=-98)
+    data["Q6b"]["rows"][1][11] = -2
+    data["Q6b"]["rows"][2][11] = -3
+    data["Q6b"]["rows"][2][13] = -23
+    data["days"]["rows"][7][7] = 26
+    for row in data["items"]["rows"]:
+        if row[4].startswith("2027-01-01") and row[6] in ("new", "other"):
+            row[9] = -2 if row[6] == "new" else -3
+    return data
+
+
 class Pilot(unittest.TestCase):
     def run_case(self, data, request=REQUEST):
         self.calls = []
@@ -100,6 +115,141 @@ class Pilot(unittest.TestCase):
         self.assertIsNone(b["offers"]["share"])
         self.assertFalse(unknown["found"])
         self.assertNotIn("rows", json.dumps(r))
+
+    def test_item_profiles_distinguish_local_and_cabinet_effects_without_priorities(self):
+        r = self.run_case(fixture())
+        block = r["item_profiles"]
+        self.assertEqual(block["a01"]["count"], 0)
+        items = {p["key"]:p for p in block["profiles"]}
+        self.assertEqual(list(items), ["new", "old", "other", "same"])
+        self.assertEqual(block["count"], len(items))
+        p = items["same"]
+        self.assertEqual((p["macro_key"], p["presence"], p["qty"]), ("A", "both", [7, 7]))
+        self.assertEqual((p["gp"], p["delta_gp"], p["gp_growth_pct"]), ([210, 217], 7, 3.33))
+        self.assertEqual((p["unit_revenue_growth_pct"], p["unit_gp_growth_pct"]), (50, 3.33))
+        self.assertEqual(p["cabinet"]["margin_contribution_pp"], -9.1)
+        self.assertEqual(p["macro"]["margin_contribution_pp"], -11.42)
+        self.assertEqual(p["cabinet"]["gp_growth_contribution_pp"], 2.26)
+        self.assertEqual(p["macro"]["gp_growth_contribution_pp"], 2.41)
+        self.assertTrue({"cabinet_gain", "macro_gain", "cabinet_margin_drag"} <= set(p["reasons"]))
+        self.assertEqual(items["old"]["presence"], "only_base")
+        self.assertEqual(items["old"]["gp_sign"], [1, None])
+        self.assertFalse(items["old"]["a01"])
+        self.assertEqual(items["other"]["gp_sign"], [1, 0])
+        self.assertIsNone(items["other"]["macro_key"])
+        self.assertIsNone(items["new"]["macro"]["gp_growth_contribution_pp"])
+        self.assertNotIn("priority", json.dumps(block))
+        self.assertNotIn("score", json.dumps(block))
+
+    def test_a01_uses_current_gp_not_delta_or_presence(self):
+        r = self.run_case(negative_fixture())
+        self.assertIn("A01", r["flags"])
+        block = r["item_profiles"]
+        negative = {p["key"]:p for p in block["profiles"] if p["a01"]}
+        self.assertEqual(set(negative), {"other", "new"})
+        self.assertEqual(negative["new"]["presence"], "only_current")
+        self.assertEqual(negative["new"]["a01_share_pct"], 40)
+        self.assertEqual(negative["other"]["a01_share_pct"], 60)
+        a = block["a01"]
+        self.assertEqual((a["count"], a["only_current"], a["both"], a["remaining_count"]), (2, 1, 1, 0))
+        self.assertEqual(a["current_gp"], -5)
+        self.assertEqual(r["totals"]["gp"], [310, 212])
+
+    def test_percent_only_is_a_projection_of_the_same_verified_run(self):
+        base = self.run_case(negative_fixture())
+        r = self.run_case(negative_fixture(), REQUEST | dict(output_mode="percent_only"))
+        self.assertEqual(r["status"], "PRELIMINARY", r)
+        self.assertEqual(self.calls, ["Q6a", "Q6b", "days", "items"])
+        self.assertEqual(r["output_mode"], "percent_only")
+        self.assertEqual(r["checked_facts_count"], len(base["checked_facts"]))
+        self.assertEqual(r["macro"]["profile_remainder"]["count"], 0)
+        self.assertEqual(r["offers"]["presence"]["both"]["qty"], [8, 8])
+        self.assertEqual(r["totals"]["gp_growth_pct"], base["totals"]["gp_growth_pct"])
+        self.assertEqual(r["flags"], base["flags"])
+        self.assertEqual(r["item_profiles"]["a01"]["count"], 2)
+        self.assertEqual(r["item_profiles"]["profiles"][0]["gp_sign"], [None, -1])
+        self.assertEqual(r["macro"]["largest_comparable_abs"]["delta_gp_sign"], -1)
+        forbidden = {"gp", "cost", "revenue", "delta_gp", "unit_revenue", "unit_gp", "current_gp",
+                     "delta_unit_gp", "delta_unit_revenue", "checked_facts", "declines", "offsets",
+                     "covered", "remaining", "macro_declines", "macro_offsets"}
+        def verify(value):
+            if isinstance(value, dict):
+                self.assertFalse(forbidden.intersection(value))
+                for k, v in value.items():
+                    if k != "numeric_formats":
+                        verify(v)
+            elif isinstance(value, list):
+                for item in value:
+                    verify(item)
+        verify(r)
+        self.assertNotIn("remaining", r["offers"])
+        self.assertNotIn("remaining", r["details"][0]["offers"])
+        self.assertNotIn("ВП за две недели по отдельности", json.dumps(r, ensure_ascii=False))
+
+    def test_percent_only_is_invariant_to_scaling_all_amounts(self):
+        request = REQUEST | dict(output_mode="percent_only")
+        for sample in (fixture, negative_fixture):
+            reference = self.run_case(sample(), request)
+            self.assertEqual(reference["status"], "PRELIMINARY")
+            for scale in (17, 10393):
+                data = sample()
+                for table in data.values():
+                    for i, name in enumerate(table["columns"]):
+                        if name.strip("[]01") in ("Revenue", "GP", "Cost", "DeltaGP"):
+                            for row in table["rows"]:
+                                if row[i] is not None:
+                                    row[i] *= scale
+                self.assertEqual(self.run_case(data, request), reference)
+
+    def test_negative_current_gp_can_improve_and_a01_counts_include_omitted_profiles(self):
+        scope, days, _ = parameters(REQUEST)
+        pairs = {f"K{i:02}": ((20, 1, -3, 1), (20, 1, -1, 1)) for i in range(50)}
+        pairs["flat"] = ((20, 1, 5, 1), (20, 1, 5, 1))
+        total = [(1020, 51, -145, 51), (1020, 51, -45, 51)]
+        offers = [dict(key=k, sku=k, channel="CL", rev=[20]*2, cost=[1]*2, gp=[a[2], b[2]], qty=[1]*2)
+                  for k, (a, b) in pairs.items()]
+        result = weekly.summary(scope, days, total, {"M":total}, offers, pairs, dict.fromkeys(pairs, "M"),
+                                [], {"M":100}, ["K49", "flat"])
+        block = present(result.copy(), "full")["item_profiles"]
+        self.assertEqual(block["count"], 51)
+        self.assertEqual(block["count"], block["shown"] + block["remaining_count"])
+        self.assertGreater(block["remaining_count"], 0)
+        items = {p["key"]:p for p in block["profiles"]}
+        self.assertTrue(items["K49"]["a01"])
+        self.assertEqual(items["K49"]["delta_gp"], 2)
+        self.assertEqual(items["K49"]["a01_share_pct"], 2)
+        self.assertEqual(items["flat"]["reasons"], ["requested"])
+        a = block["a01"]
+        self.assertEqual((a["count"], a["both"], a["current_gp"]), (50, 50, -50))
+        self.assertEqual(a["shown"], len(items)-1)
+        self.assertEqual(a["remaining_count"], 50-a["shown"])
+        self.assertTrue(set(a["next_keys"]).isdisjoint(items))
+        following = present(result.copy(), "full", block["next_offset"])["item_profiles"]
+        next_ids = {p["key"] for p in following["profiles"]}
+        self.assertTrue(next_ids.isdisjoint(items))
+        self.assertEqual(next_ids | items.keys(), pairs.keys())
+        self.assertIsNone(following["next_offset"])
+        self.assertEqual(following["a01"]["count"], 50)
+
+    def test_percent_only_blocks_without_numeric_gap_and_validates_input_before_fetch(self):
+        data = fixture()
+        data["items"]["rows"][0][9] = 7654321
+        r = self.run_case(data, REQUEST | dict(output_mode="percent_only"))
+        self.assertEqual((r["status"], r["step"]), ("BLOCKED", "items"))
+        self.assertIn("GP", r["reason"])
+        self.assertNotIn("7654291", json.dumps(r))
+        self.assertNotIn("item_profiles", r)
+        for invalid in [dict(output_mode=x) for x in ("", None, True, "unknown")] + [
+                dict(item_offset=x) for x in (-1, 10000, "0", True)] + [
+                dict(inspect_items=x) for x in (["a"]*2, "same", [3], [" "], list("123456789"))]:
+            self.assertEqual(self.run_case({}, REQUEST | invalid)["step"], "input")
+            self.assertFalse(self.calls)
+        seen = self.run_case(fixture(), REQUEST | dict(inspect_items=["other", "not_found"]))
+        self.assertEqual(seen["item_profiles"]["missing"], ["not_found"])
+        self.assertIn("requested", next(p for p in seen["item_profiles"]["profiles"] if p["key"] == "other")["reasons"])
+        late = self.run_case(fixture(), REQUEST | dict(output_mode="percent_only", item_offset=4))
+        self.assertEqual((late["status"], late["step"]), ("BLOCKED", "output"))
+        self.assertNotIn("item_profiles", late)
 
     def test_presence_bridges_profit_growth_and_margin_without_netting_offers(self):
         result = self.run_case(fixture())
@@ -197,6 +347,11 @@ class Pilot(unittest.TestCase):
         base = (503, 0, 100, 1)
         accepted = weekly.presence([(base, (100, 0, 10, 1))], [base, (100, 0, 10.01, 1)])
         self.assertEqual(accepted["both"]["margin_contribution_pp"], -9.88)
+
+    def test_percent_sign_uses_actual_movement_even_when_displayed_delta_is_zero(self):
+        for value, sign in ((1.004, 1), (.996, -1), (1, 0)):
+            pair = [(10, 4, 1, 1), (10, 4, value, 1)]
+            self.assertEqual(relative(weekly.economics(pair))["delta_gp_sign"], sign)
 
     def test_absent_current_macro_and_half_cent_do_not_create_false_rates_or_conflicting_totals(self):
         pair = [(100, 5, 2.675, 1), None]

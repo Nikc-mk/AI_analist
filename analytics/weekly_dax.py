@@ -22,14 +22,21 @@ LIMITS = {"Q6a": 2, "Q6b": 1000, "days": 15, "items": 10000}
 
 def parameters(request):
     required = {*SCOPE, "cabinet", "end_date"}
-    if not isinstance(request, dict) or not required <= request.keys() <= required | {"inspect_macros"}:
+    optional = {"inspect_macros", "inspect_items", "output_mode", "item_offset"}
+    if not isinstance(request, dict) or not required <= request.keys() <= required | optional:
         raise ValueError
     if any(request[k] != v for k, v in SCOPE.items()) or not valid_name(request["cabinet"]):
         raise ValueError
-    inspect = request.get("inspect_macros", [])
-    if (not isinstance(inspect, list) or len(inspect) > 3 or not all(map(valid_name, inspect))
-            or len(set(inspect)) != len(inspect)):
+    if request.get("output_mode", "full") not in ("full", "percent_only"):
         raise ValueError
+    offset = request.get("item_offset", 0)
+    if type(offset) is not int or not 0 <= offset < LIMITS["items"]:
+        raise ValueError
+    for field, limit in (("inspect_macros", 3), ("inspect_items", 8)):
+        values = request.get(field, [])
+        if (not isinstance(values, list) or len(values) > limit or not all(map(valid_name, values))
+                or len(set(values)) != len(values)):
+            raise ValueError
     text = request["end_date"]
     if not isinstance(text, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
         raise ValueError
@@ -37,7 +44,7 @@ def parameters(request):
     if end < date(1900, 3, 14):
         raise ValueError
     days = tuple(end - timedelta(days=i) for i in reversed(range(14)))
-    return (*SCOPE.values(), request["cabinet"]), days, inspect
+    return (*SCOPE.values(), request["cabinet"]), days, request.get("inspect_macros", [])
 
 
 def queries(scope, days):
