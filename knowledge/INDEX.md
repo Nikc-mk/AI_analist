@@ -17,6 +17,7 @@ profit — ВП, маржа, МАКРО · sales — продажи, оборо�
 | [SALES-01](cards/SALES-01.md) | profit, sales, planning, buyout, advertising | * | * | * | critical | confirmed |
 | [TMZ-01](cards/TMZ-01.md) | inventory, profit, sales | * | * | * | critical | confirmed |
 | [ADS-01](cards/ADS-01.md) | advertising | * | * | * | normal | detected |
+| [ECOM-01](cards/ECOM-01.md) | * | ЕКОМ | * | * | normal | confirmed |
 | [FBO-01](cards/FBO-01.md) | inventory | * | * | FBO | normal | detected |
 | [FUN-01](cards/FUN-01.md) | buyout, funnel, advertising | * | * | * | normal | detected |
 | [SKU-01](cards/SKU-01.md) | sku | * | * | * | normal | detected |
