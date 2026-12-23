@@ -1,4 +1,8 @@
-# Карта SSAS — статус: НЕ ПРОВЕРЕНА
+# Карта SSAS — версия уточнена, финансовые сценарии не допущены
+
+По результатам DMV, переданным владельцем 23.12.2026: **SQL Server 2022 Analysis Services (16.x), Tabular, уровень совместимости 1600**. Версию движка определяй по `DBMSVersion` из `$SYSTEM.DISCOVER_PROPERTIES` и столбцу Analysis Services в [таблице сборок Microsoft](https://support.microsoft.com/en-us/servicing/sql/sql-server-2022/kb5023451-build-versions). Одна сборка компонента встречается в нескольких пакетах CU.
+
+Фактический уровень модели — `COMPATIBILITY_LEVEL` текущего каталога из `$SYSTEM.DBSCHEMA_CATALOGS`. Он совпал с BIM. `SupportedCompatibilityLevels` описывает возможности сервера, а не варианты отката модели. [Microsoft](https://learn.microsoft.com/en-us/analysis-services/tabular-models/compatibility-level-for-tabular-models-in-analysis-services?view=sql-analysis-services-2025) указывает, что повышение уровня необратимо. Совпадение уровня не подтверждает версии формул или выполнение конкретного DAX.
 
 Статический разбор 22.12.2026: уровень 1600, 14 таблиц, 296 столбцов, 23 связи (22 активные). Всего 182 меры: 171 в таблице `Меры` и 11 скрытых в других таблицах. В [предыдущем снимке](../audit/first_review.md) было 81 + 11. По сообщению пользователя, MCP видит 171 меру в группе `Меры`, контрольный DAX и Q1 выполнены, выборочные суммы сверены с кубом. Совпадение числа мер не подтверждает идентичность версий.
 
