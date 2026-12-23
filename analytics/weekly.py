@@ -9,8 +9,9 @@ import sys
 
 import knowledge
 from . import p1
+from .scope import DataVersionError, check_version, valid_name
 from .weekly_dax import (DAY, DIMS, ITEM, LIMITS, MACRO, MEASURES, MONEY_TOLERANCE, SOURCE_COLUMNS,
-                         parameters, queries, valid_name)
+                         parameters, queries)
 
 
 class Block(Exception):
@@ -367,17 +368,14 @@ def investigate(request, fetch):
               "Указатель базы знаний устарел")
         chosen = knowledge.select(cards, scope[0], scope[1], ["profit", "sku"], scope[2])
         rules = {c.id: c.body for c in chosen}
-        check({"CL-YD-001", "GP-01", "MP-01", "TMZ-01", "SKU-01"} <= rules.keys(),
+        check({"CL-YD-001", "GP-01", "MP-01", "SALES-01", "TMZ-01", "SKU-01"} <= rules.keys(),
               "Не хватает обязательных правил")
         versions = set()
         for step, query in queries(scope, days):
             data = fetch(step, query, LIMITS[step])
             rows = list(table(data, step, scope))
             counts[step] = len(rows)
-            version = data.get("data_version")
-            check(version is None or type(version) is int or valid_name(version), "Некорректная версия данных")
-            versions.add(version)
-            check(len(versions) == 1, "Версия данных изменилась")
+            check_version(versions, data.get("data_version"))
             normalize_facts(rows, step, formats)
             if step == "Q6a":
                 check(len(rows) == 1, "Ожидался один итог кабинета")
@@ -403,11 +401,13 @@ def investigate(request, fetch):
         result.update(rules=rules, row_counts=counts, numeric_formats=formats, gp_checks=gp_checks,
                       version_checked=None not in versions,
                       limits=["Только сверка загруженного факта, закрытие и допуск не подтверждены.", p1.API_COST_NOTE,
-                              "Нет данных ТМЗ. Нет плана, локальных ДРР и выкупаемости кабинета.",
+                              "SALES-01: история продаж API пересчитывается. Не смешивать данные разных запусков.",
+                              "TMZ-01: в CL нет FBO и данных ТМЗ. По отсутствию продаж нельзя установить дефицит.",
+                              "Нет плана, локальных ДРР и выкупаемости кабинета.",
                               "МАКРО и предложения не складывать. До 3 лидеров каждого знака, покрытие по полному составу.",
                               "null в паре позиции — нет учтённых операций. Это не доказательство причины."])
         return result
-    except Block as exc:
+    except (Block, DataVersionError) as exc:
         reason = str(exc)
     except (ValueError, KeyError, TypeError, OSError, ArithmeticError):
         reason = {"input": "Нужны CL / YD / DBS, точный кабинет, дата YYYY-MM-DD и до трёх МАКРО.",

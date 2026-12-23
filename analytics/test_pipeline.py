@@ -100,6 +100,75 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError,"Схема работы"):
             server.table(data,START,END,filters|{"scheme":"FBP"},True)
 
+    def test_inventory_requires_an_explicit_ecom_fbo_slice(self):
+        for channel, scheme in (("CL","DBS"),("CL","FBS"),("ЕКОМ","DBS"),("ЕКОМ","FBP"),
+                                ("ЕКОМ","FBS"),("ЕКОМ",""),("ЕКОМ","FBO")):
+            filters = dict(channel=channel,market="YD",scheme=scheme,category="P4")
+            query = server.dax(START,END,filters,False,split=True,signals=True)
+            self.assertIn("[Воронка показы]",query)
+            for measure in ("ТМЗ свободный на конец периода, шт","ТМЗ транзит на конец периода, шт"):
+                self.assertEqual(f"[{measure}]" in query,scheme=="FBO",filters)
+            if not scheme:
+                self.assertIn('TREATAS({"DBS","FBO","FBP","FBS"}',query)
+
+    def test_non_fbo_zero_cannot_become_a_stockout(self):
+        data = fixture()
+        ordinary = ["shows","clicks","carts","orders","ads"]
+        for channel, scheme in (("CL","DBS"),("ЕКОМ","FBO")):
+            filters = SCOPE|dict(channel=channel,scheme=scheme)
+            rows = [[r[0],channel,*r[2:8],scheme] for r in data["rows"]]
+            controls = server.daily_rows(data|dict(columns=FACT_COLUMNS,rows=rows),START,END,filters)
+            columns = FACT_COLUMNS+["[Товар_Но]","[Кабинет]"]+[f"[{k}]" for k in ordinary]
+            detail = [r+["T1","Cab",10,5,3,2,1] for r in rows]
+            with_stock = data|dict(columns=columns+["[stock]","[transit]"],rows=[r+[0,1] for r in detail])
+            if scheme=="DBS":
+                with self.assertRaises(ValueError):
+                    server.matched_offers(with_stock,filters,controls)
+                offers = server.matched_offers(data|dict(columns=columns,rows=detail),filters,controls)
+                self.assertNotIn("empty",offers[0])
+                self.assertNotIn("A05",server.p1.financial(channel,[210,210],offers)["flags"])
+            else:
+                offers = server.matched_offers(with_stock,filters,controls)
+                self.assertEqual(offers[0]["empty"],[7,7])
+                self.assertEqual(offers[0]["transit"],[1,1])
+
+    async def test_p1_rejects_mixed_sales_snapshots_before_reading_more(self):
+        service = server.Analytics("PROD")
+        for first, second, reason in ((1,"different","Версия данных изменилась"),
+                                      (1,None,"не на всех этапах"),(None,1,"не на всех этапах"),
+                                      (1,True,"Некорректная версия данных")):
+            replies = [(fixture()|dict(data_version=v),False) for v in (first,second)]
+            with patch.object(service.adapter,"daily",side_effect=replies) as read:
+                with self.assertRaisesRegex(ValueError,reason):
+                    await service.investigate(str(END),**SCOPE,mode="p1")
+                self.assertEqual(read.await_count,2)
+
+    async def test_mixed_ecom_sales_reconcile_even_without_version_metadata(self):
+        async def daily(start,end,filters,plan,split=False):
+            extra = ["[plan_gp]","[plan_rev]"] if plan else ["[Товар_Но]","[Кабинет]"] if split else []
+            rows = []
+            for i in range((end-start).days+1):
+                for scheme,gp in (("FBO",10),("FBP",20)):
+                    if plan and scheme=="FBP" and i in revised_days:
+                        gp += .01
+                    rows.append([str(start+timedelta(days=i)),"ЕКОМ",100,70,gp,1,"WB","P4",scheme]+
+                                ([30,100] if plan else ["T1","Cab"] if split else []))
+            return dict(columns=FACT_COLUMNS+extra,rows=rows,row_count=len(rows),truncated=False), False
+
+        service = server.Analytics("PROD")
+        args = SCOPE|dict(channel="ЕКОМ",mode="p1")
+        revised_days = set()
+        with patch.object(service.adapter,"daily",side_effect=daily):
+            result = await service.investigate(str(END),**args)
+            self.assertEqual(result["totals"]["current"]["gp"],210)
+            self.assertEqual(set(result["by_scheme"]),{"FBO","FBP"})
+            self.assertNotIn("A05",result["p1"]["flags"])
+            self.assertIn("empty",result["p1"]["unavailable"])
+            self.assertIn("TMZ-01",str(result["p1"]["limits"]))
+            for revised_days in (set(range(14)),{0,7}):
+                with self.assertRaisesRegex(ValueError,"MTD"):
+                    await service.investigate(str(END),**args)
+
     async def test_no_plan_below_plan_code(self):
         service = server.Analytics("PROD")
         with patch.object(service.adapter,"daily") as read:
@@ -169,6 +238,8 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["factors_rub"],dict(volume=231,unit_gp=-273,residual=0))
                 if mode=="p1":
                     p = result["p1"]
+                    self.assertFalse(result["version_checked"])
+                    self.assertIn("SALES-01",str(p["limits"]))
                     self.assertIn("A03",p["flags"])
                     self.assertTrue(p["checked_facts"])
                     entry = p["coverage"]["positions"][0]
@@ -196,7 +267,8 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                 gp = 31+(end-day).days
                 row = [str(day),"CL",100+gp,100,gp,1,"WB","P4","DBS"]
                 rows.append(row+([40,140] if plan else ["T1","Тестовый кабинет"] if split else []))
-            return dict(columns=FACT_COLUMNS+extra,rows=rows,row_count=len(rows),truncated=False), False
+            return dict(columns=FACT_COLUMNS+extra,rows=rows,row_count=len(rows),truncated=False,
+                        data_version="PRIVATE_VERSION"), False
 
         service = server.Analytics("PROD")
         with patch.object(service.adapter,"daily",side_effect=daily):
@@ -208,6 +280,8 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                 if mode=="trend":
                     self.assertEqual(result["signals"]["trend_gp_rub_per_day"],-1)
                 if mode=="p1":
+                    self.assertTrue(result["version_checked"])
+                    self.assertNotIn("PRIVATE_VERSION",str(result))
                     self.assertEqual(result["p1"]["delta"],-49)
                     self.assertEqual(result["p1"]["scheme_shortfalls"],{"DBS":35})
 

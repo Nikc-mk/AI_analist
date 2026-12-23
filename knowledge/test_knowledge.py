@@ -38,6 +38,15 @@ class Coverage(unittest.TestCase):
         self.assertIn("DAX-001", ids)
         self.assertIn("CL-YD-001", ids)
 
+    def test_api_history_applies_to_sales_and_metrics_using_actual_sales(self):
+        cards = load()
+        for channel, market, scheme in [("CL", "YD", "DBS"), ("ЕКОМ", "WB", "FBO"),
+                                        ("ЕКОМ", "OZON", "FBS")]:
+            for topic in ("sales", "profit", "planning", "buyout", "advertising"):
+                selected = select(cards, channel, market, [topic], scheme)
+                self.assertIn("SALES-01", {c.id for c in selected if c.status == "confirmed"})
+        self.assertNotIn("SALES-01", {c.id for c in select(cards, "ЕКОМ", "WB", ["inventory"])})
+
     def test_no_silent_fallback(self):
         cards = load()
         for channel, market, topic, scheme in [("CL", "YD", "sales", "FBO"),

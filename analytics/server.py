@@ -15,10 +15,10 @@ from mcp.server.fastmcp import FastMCP
 
 if __package__:
     from . import p1
-    from .scope import Channel, Market, Scheme, allowed_schemes
+    from .scope import Channel, Market, Scheme, allowed_schemes, check_version
 else:
     import p1
-    from scope import Channel, Market, Scheme, allowed_schemes
+    from scope import Channel, Market, Scheme, allowed_schemes, check_version
 
 HERE = Path(__file__).resolve().parent
 FIELDS = {"rev":"Оборот факт API, руб", "cost":"Себестоимость факт API, руб",
@@ -55,8 +55,15 @@ def validate_filters(filters, plan):
 
 DETAIL_KEYS = (*PLAN_KEYS,"item","cabinet")
 SIGNALS = {"shows":"Воронка показы","clicks":"Переходы в карточку","carts":"Добавили в корзину",
-           "orders":"Оборот созданный API, шт","stock":"ТМЗ свободный на конец периода, шт",
-           "transit":"ТМЗ транзит на конец периода, шт","ads":"Расходы по РК"}
+           "orders":"Оборот созданный API, шт","ads":"Расходы по РК"}
+INVENTORY = {"stock":"ТМЗ свободный на конец периода, шт","transit":"ТМЗ транзит на конец периода, шт"}
+
+
+def detail_signals(filters):
+    # TMZ-01: a mixed sales slice must not acquire zero-stock days for other schemes.
+    if filters["channel"]=="ЕКОМ" and filters.get("scheme")=="FBO":
+        return SIGNALS | INVENTORY
+    return SIGNALS
 
 
 def dax(start, end, filters, plan, split=False, signals=False):
@@ -75,7 +82,7 @@ def dax(start, end, filters, plan, split=False, signals=False):
             args.append('TREATAS({"'+v.replace('"','""')+'"},'+DIMS[k]+')')
     fields = FIELDS | (PLAN if plan else {})
     if split and signals:
-        fields.update(SIGNALS)
+        fields.update(detail_signals(filters))
     args.extend(f'"{alias}", [{measure}]' for alias,measure in fields.items())
     return "EVALUATE SUMMARIZECOLUMNS(\n"+",\n".join(args)+f"\n) ORDER BY {DAY}"
 
@@ -262,15 +269,31 @@ class SSASAdapter:
         return data, cfg.get("returns_validated") is True
 
 
+def reconcile_sales(gaps, start, label):
+    """Check the same dates by scheme and in total, before rounding to cents."""
+    daily, weekly, overlap = {}, {}, {}
+    for (day,scheme),row in gaps.items():
+        week = (day-start).days//7
+        for bucket,period in ((daily,day),(weekly,week),(overlap,None)):
+            for scope in (scheme,None):
+                part = bucket.setdefault((period,scope),dict.fromkeys(FIELDS,0))
+                for k,v in row.items():
+                    part[k] += v
+    for bucket,control in ((daily,"дневным контролем"),(weekly,"итогом недели"),(overlap,"итогом за общие даты")):
+        if any(abs(v) > (0 if k=="qty" else Decimal("0.01")) for row in bucket.values() for k,v in row.items()):
+            raise ValueError(f"{label} не совпадает с {control}")
+
+
 def matched_offers(payload, filters, controls):
     """Reject partial/duplicate offers. Compare each day's four measures to control totals."""
     names = [c.split("[")[-1].rstrip("]") for c in payload["columns"]]
     dim = {k:DIMS[k].split("[")[-1].rstrip("]") for k in DETAIL_KEYS}
     fixed = {"Дата",*dim.values(),*FIELDS}
     extra = set(names)-fixed
+    signals = set(detail_signals(filters))
     if (payload.get("truncated") is not False or len(payload["rows"]) != payload.get("row_count")
             or len(set(names)) != len(names) or not fixed.issubset(names)
-            or extra not in (set(),set(SIGNALS),set(SIGNALS)|{"refunds"})):
+            or extra not in (set(),signals,signals|{"refunds"})):
         raise ValueError("Неполная или неожиданная детализация")
     days = {d:i for i,d in enumerate(sorted(set(controls["day"])))}
     checks = {(r["day"],r["scheme"]):{k:Decimal(str(r[k])) for k in FIELDS} for r in controls.to_dicts()}
@@ -299,7 +322,7 @@ def matched_offers(payload, filters, controls):
             checks[d,scheme][k] -= value
         for k in extra:
             pair = entry.setdefault(k,[0,0])
-            if k in ("stock","transit"):
+            if k in INVENTORY:
                 if day%7==6:
                     pair[day//7] = r[k]
             else:
@@ -308,18 +331,7 @@ def matched_offers(payload, filters, controls):
             entry.setdefault("empty",[0,0])[day//7] += r["stock"]==0
     if not offers or len(seen) != len(days)*len(offers):
         raise ValueError("Нет ежедневных значений для части позиций; отсутствие строки не ноль")
-    def mismatch(row):
-        return any(abs(v) > (0 if k=="qty" else Decimal("0.01")) for k,v in row.items())
-    if any(mismatch(row) for row in checks.values()):
-        raise ValueError("Детализация не совпадает с дневным контролем")
-    weekly_errors = {}
-    for (d,scheme),row in checks.items():
-        for scope in (scheme,None):
-            part = weekly_errors.setdefault((days[d]//7,scope),dict.fromkeys(FIELDS,0))
-            for k,v in row.items():
-                part[k] += v
-    if any(mismatch(row) for row in weekly_errors.values()):
-        raise ValueError("Детализация не совпадает с итогом недели")
+    reconcile_sales(checks,min(days),"Детализация")
     for offer in offers.values():
         for k in FIELDS:
             offer[k] = list(map(float,offer[k]))
@@ -343,12 +355,14 @@ class Analytics(FastMCP):
             raise ValueError("Неизвестный параметр analytics_investigate")
         return await super().call_tool(name, arguments)
 
-    async def read_checked(self, *args):
+    async def read_checked(self, *args, versions=None):
         data, confirmed = await self.adapter.daily(*args)
         source = self.adapter_class.source
         if (self.adapter.source!=source or data.get("source",source)!=source or
                 data.get("environment",self.environment)!=self.environment):
             raise ValueError("Нет данных: источник не соответствует окружению")
+        if versions is not None:
+            check_version(versions,data.get("data_version"))
         return data,confirmed
 
     async def portfolio(self, end, filters):
@@ -357,10 +371,11 @@ class Analytics(FastMCP):
         start = end-timedelta(days=13)
         first = end.replace(day=1)
         offset = timedelta(days=364)
-        plan,_ = await self.read_checked(first,end,filters,True)
-        data,confirmed = await self.read_checked(start,end,filters,False)
-        history,_ = await self.read_checked(start-offset,end-offset,filters,False)
-        split,validated = await self.read_checked(start,end,filters,False,True)
+        versions = set()
+        plan,_ = await self.read_checked(first,end,filters,True,versions=versions)
+        data,confirmed = await self.read_checked(start,end,filters,False,versions=versions)
+        history,_ = await self.read_checked(start-offset,end-offset,filters,False,versions=versions)
+        split,validated = await self.read_checked(start,end,filters,False,True,versions=versions)
         controls = daily_rows(data,start,end,filters)
         current = rollup(controls)
         weekly = summary(current)
@@ -374,8 +389,10 @@ class Analytics(FastMCP):
         def comparable(frame):
             return {(r["day"],r["scheme"]):r for r in frame.to_dicts() if r["day"]>=overlap}
         a,b = comparable(planned),comparable(controls)
-        if a.keys()!=b.keys() or any(abs(a[key][k]-b[key][k]) > .010001 for key in a for k in FIELDS):
-            raise ValueError("Факт MTD и недель не совпадает")
+        if a.keys()!=b.keys():
+            raise ValueError("Разный охват дат или схем в MTD и недельном факте")
+        gaps = {key:{k:Decimal(str(a[key][k]))-Decimal(str(b[key][k])) for k in FIELDS} for key in a}
+        reconcile_sales(gaps,start,"Факт MTD")
         totals = summary(month,True)
         def bridge(t):
             return p1.plan_bridge(t["gp"],t["rev"],t["plan_gp"],t["plan_rev"])
@@ -388,6 +405,10 @@ class Analytics(FastMCP):
             raise ValueError("Знак динамики P1 расходится с недельным контролем")
         result["priority"] = p1.priority(result)
         result["limits"] = ["Недоступные признаки: "+", ".join(result["unavailable"])]
+        if None in versions:
+            result["limits"].append("SALES-01: общая версия данных не подтверждена. История продаж API пересчитывается.")
+        if "stock" not in detail_signals(filters):
+            result["limits"].append("TMZ-01: остатки на складах маркетплейсов доступны только в срезе ЕКОМ / FBO.")
         if confirmed and validated:
             by_key = {r["key"]:r for r in offers}
             for entry in result["coverage"]["positions"]:
@@ -400,7 +421,7 @@ class Analytics(FastMCP):
         else:
             result["limits"].append("Не подтверждена датировка возвратов: только денежные вклады")
         return dict(totals=weekly,by_scheme=by_scheme(controls),rows=14,gp_check="api_reconciled",
-                    cost_note=p1.API_COST_NOTE,p1=result,mtd_from=str(first),
+                    cost_note=p1.API_COST_NOTE,version_checked=None not in versions,p1=result,mtd_from=str(first),
                     plan_grain=[*(DIMS[k] for k in PLAN_KEYS),DAY],
                     **{"from":str(start),"to":str(end)})
 

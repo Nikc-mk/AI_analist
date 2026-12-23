@@ -3,6 +3,8 @@ from datetime import date, timedelta
 from decimal import Decimal
 import re
 
+from .scope import valid_name
+
 
 SCOPE = {"channel": "CL", "market": "YD", "scheme": "DBS"}
 DIMS = ("Канал", "Маркетплейс", "Схема работы", "Кабинет")
@@ -16,11 +18,6 @@ MEASURES = {
 SOURCE_COLUMNS = {"Revenue": "sales_amount", "Cost": "cost_amount", "GP": "profit_amount", "Qty": "sales_qty"}
 MONEY_TOLERANCE = Decimal("0.01")
 LIMITS = {"Q6a": 2, "Q6b": 1000, "days": 15, "items": 10000}
-
-
-def valid_name(value):
-    return (isinstance(value, str) and 0 < len(value) <= 150 and value == value.strip()
-            and value.isprintable())
 
 
 def parameters(request):

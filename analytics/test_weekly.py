@@ -73,7 +73,7 @@ class Pilot(unittest.TestCase):
             financial.assert_called_once()
             self.assertEqual({row["sku"] for row in financial.call_args.args[2]}, {"same", "other", "old", "new"})
         self.assertEqual(r["periods"], [["2026-12-25", "2026-12-31"], ["2027-01-01", "2027-01-07"]])
-        self.assertEqual(set(r["rules"]), {"CL-YD-001", "GP-01", "TMZ-01", "MP-01", "SKU-01"})
+        self.assertEqual(set(r["rules"]), {"CL-YD-001", "GP-01", "TMZ-01", "MP-01", "SALES-01", "SKU-01"})
         self.assertTrue(r["checked_facts"])
         self.assertFalse(r["version_checked"])
         self.assertEqual([c["period"] for c in r["gp_checks"]], r["periods"])
@@ -314,7 +314,9 @@ class Pilot(unittest.TestCase):
                     dict(end_date="20260101"), dict(inspect_macros=["B", "B"]), dict(cabinet="x\ny")]:
             self.assertEqual(self.run_case({}, REQUEST | bad)["step"], "input")
             self.assertFalse(self.calls)
-        with patch.object(weekly.knowledge, "select", return_value=[]):
+        cards = weekly.knowledge.load()
+        selected = weekly.knowledge.select(cards, "CL", "YD", ["profit", "sku"], "DBS")
+        with patch.object(weekly.knowledge, "select", return_value=[c for c in selected if c.id != "SALES-01"]):
             self.assertEqual(self.run_case({})["step"], "knowledge")
             self.assertFalse(self.calls)
 
@@ -385,6 +387,15 @@ class Pilot(unittest.TestCase):
                 self.assertTrue(result["version_checked"])
             else:
                 self.assertEqual(result["status"], "BLOCKED")
+        for first, second, reason in [("batch-01", None, "не на всех этапах"), (None, "batch-01", "не на всех этапах"),
+                                      ("batch-01", "batch-02", "Версия данных изменилась")]:
+            data = fixture()
+            data["Q6a"]["data_version"] = first
+            data["Q6b"]["data_version"] = second
+            result = self.run_case(data)
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn(reason, result["reason"])
+            self.assertEqual(self.calls, ["Q6a", "Q6b"])
 
     def test_hidden_blank_inside_aggregate_and_accumulating_pennies(self):
         data = fixture()
