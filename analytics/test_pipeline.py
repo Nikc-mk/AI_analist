@@ -138,7 +138,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                 day = start+timedelta(days=i)
                 gp = 31+(end-day).days
                 row = [str(day),"CL",100+gp,100,gp,1,"WB","P4","DBS"]
-                rows.append(row+([40,140] if plan else ["T1","K1"] if split else []))
+                rows.append(row+([40,140] if plan else ["T1","Тестовый кабинет"] if split else []))
             return dict(columns=FACT_COLUMNS+extra,rows=rows,row_count=len(rows),truncated=False), False
 
         service = server.Analytics("PROD")

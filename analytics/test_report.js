@@ -8,6 +8,10 @@ let root
 beforeEach(async () => { root = await mkdtemp(join(tmpdir(), "отчёт МП ")) })
 afterEach(async () => { await rm(root, { recursive: true, force: true }) })
 
+const saveInFixture = input => saveReport(root, input, path => {
+  expect(path).toMatch(/^reports\/[^/]+\.html$/)
+})
+
 const report = {
   channel: "ЕКОМ",
   markdown: `# ЕКОМ / WB · 14–20 декабря
@@ -23,8 +27,13 @@ const report = {
 - Проверить цену при марже < 5%.`,
 }
 
+test("calling the writer without the OpenCode permission check creates nothing", async () => {
+  await expect(saveReport(root, report)).rejects.toThrow("save_report")
+  expect(await readdir(root)).toEqual([])
+})
+
 test("the browser download points to the exact private, self-contained report", async () => {
-  const { path, download } = await saveReport(root, report)
+  const { path, download } = await saveInFixture(report)
   const file = join(root, path)
   const url = new URL(download, "https://opencode.example")
   expect(url.searchParams.get("location[directory]")).toBe(root)
@@ -41,7 +50,7 @@ test("the browser download points to the exact private, self-contained report", 
 
 test("repeated exports are separate and only contain the requested channel", async () => {
   const cl = { channel: "CL", markdown: "# CL / YD\n\nТМЗ: нет данных." }
-  const files = await Promise.all([report, report, cl].map(input => saveReport(root, input)))
+  const files = await Promise.all([report, report, cl].map(saveInFixture))
   expect(new Set(files.map(item => item.path)).size).toBe(3)
   const html = await readFile(join(root, files[2].path), "utf8")
   expect(html).toContain("ТМЗ: нет данных.")
@@ -53,14 +62,14 @@ test("invalid scopes, empty reports and inconsistent rows are not saved", async 
     "# [WB](ЕКОМ)\n\nВП: −100 ₽", "# ЕКОМ / WB\n\n**C**L: −100 ₽",
     "# ЕКОМ / WB\n\n> | МАКРО | ВП |\n> |---|---:|\n> | А | Б | −1 200,50 ₽ |",
     "# ЕКОМ\n\n| Площадка | ВП |\n|---|---|\n| А | Б | −900 ₽ |"]) {
-    await expect(saveReport(root, { ...report, markdown })).rejects.toThrow()
+    await expect(saveInFixture({ ...report, markdown })).rejects.toThrow()
   }
-  await expect(saveReport(root, { ...report, channel: "../ЕКОМ" })).rejects.toThrow()
+  await expect(saveInFixture({ ...report, channel: "../ЕКОМ" })).rejects.toThrow()
   expect(await readdir(root)).toEqual([])
 })
 
 test("the permission check sees the actual channel and file before writing", async () => {
-  const check = path => {
+  const check = async path => {
     if (path.includes("-ЕКОМ-")) throw new Error("Запрещено")
     expect(path).toMatch(/^reports\/[^/]+-CL-[a-f0-9]+\.html$/)
   }
@@ -79,12 +88,12 @@ test("failed close leaves no copy and a retry succeeds", async () => {
     throw new Error("Ошибка закрытия")
   })
   try {
-    await expect(saveReport(root, report)).rejects.toThrow("Ошибка закрытия")
+    await expect(saveInFixture(report)).rejects.toThrow("Ошибка закрытия")
   } finally {
     spy.mockRestore()
   }
   expect(await readdir(join(root, "reports"))).toEqual([])
-  await saveReport(root, report)
+  await saveInFixture(report)
   expect(await readdir(join(root, "reports"))).toHaveLength(1)
 })
 
@@ -98,7 +107,7 @@ test("untrusted names, links, code and HTML cannot add active content", async ()
 \`<img src=x>\` &#60;iframe&#62;
 
 > [ВП]: 123`
-  const { path } = await saveReport(root, { channel: "CL", markdown })
+  const { path } = await saveInFixture({ channel: "CL", markdown })
   const html = await readFile(join(root, path), "utf8")
   expect(html).not.toMatch(/<img|<iframe|<script>|https:|javascript:/)
   expect(html).toContain("&lt;script&gt;bad()")
@@ -107,6 +116,6 @@ test("untrusted names, links, code and HTML cannot add active content", async ()
 
 test("a reports symlink cannot redirect a write", async () => {
   await symlink(root, join(root, "reports"))
-  await expect(saveReport(root, report)).rejects.toThrow()
+  await expect(saveInFixture(report)).rejects.toThrow()
   expect(await readdir(root)).toEqual(["reports"])
 })

@@ -12,16 +12,14 @@ logs/
 .env
 .env.*
 !.env.example
-opencode.json
-opencode.jsonc
-.opencode/opencode.json
-.opencode/opencode.jsonc
+# Локальные конфиги OpenCode и их копии (.jsonc, .bak, ~) в любом каталоге
+opencode.json*
 *.pem
 *.key
 .venv/
 .venv-analytics/
 .venv-markitdown/
-analytics/ssas.local.json
+analytics/ssas.local.json*
 __pycache__/
 node_modules/
 

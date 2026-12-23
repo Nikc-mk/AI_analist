@@ -113,7 +113,9 @@ document.getElementById("copy").onclick = async () => {
 `
 }
 
-export async function saveReport(root, { channel, markdown }, authorize = () => {}) {
+export async function saveReport(root, { channel, markdown }, authorize) {
+  if (typeof authorize !== "function")
+    throw new Error("Для записи нужна проверка разрешения инструмента save_report")
   const html = page(channel, render(channel, markdown))
   const stamp = new Date().toISOString().slice(0, 19).replaceAll(":", "-")
   const name = `${stamp}Z-${channel}-${crypto.randomUUID().slice(0, 8)}.html`

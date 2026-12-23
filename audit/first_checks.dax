@@ -98,3 +98,31 @@ SUMMARIZECOLUMNS(
     "PlanRows", COUNTROWS('План продажи МП')
 )
 ORDER BY 'Календарь'[Дата]
+
+// Q5. ВП CL / YD / DBS: 7–13 и 14–20 декабря 2026. Сверить закрытие обеих недель.
+// Первый запуск — итог по всем товарам и кабинетам среза.
+// Второй запуск — раскомментировать только строку МАКРО. Не отбирать TOPN.
+EVALUATE
+VAR D = DATE(2026, 12, 20)
+VAR BaseWeek = DATESBETWEEN('Календарь'[Дата], D - 13, D - 7)
+VAR ReportWeek = DATESBETWEEN('Календарь'[Дата], D - 6, D)
+RETURN
+SUMMARIZECOLUMNS(
+    'Справочник кабинеты'[Канал],
+    'Справочник кабинеты'[Маркетплейс],
+    'Справочник кабинеты'[Схема работы],
+    // 'Справочник товар'[МАКРО код],
+    TREATAS({"CL"}, 'Справочник кабинеты'[Канал]),
+    TREATAS({"YD"}, 'Справочник кабинеты'[Маркетплейс]),
+    TREATAS({"DBS"}, 'Справочник кабинеты'[Схема работы]),
+    "Revenue0", CALCULATE([Оборот факт API, руб], BaseWeek),
+    "Cost0", CALCULATE([Себестоимость факт API, руб], BaseWeek),
+    "GP0", CALCULATE([Прибыль валовая факт API, руб], BaseWeek),
+    "Revenue1", CALCULATE([Оборот факт API, руб], ReportWeek),
+    "Cost1", CALCULATE([Себестоимость факт API, руб], ReportWeek),
+    "GP1", CALCULATE([Прибыль валовая факт API, руб], ReportWeek),
+    "DeltaGP",
+        VAR BaseGP = CALCULATE([Прибыль валовая факт API, руб], BaseWeek)
+        VAR ReportGP = CALCULATE([Прибыль валовая факт API, руб], ReportWeek)
+        RETURN IF(NOT(ISBLANK(BaseGP) || ISBLANK(ReportGP)), ReportGP - BaseGP)
+)
