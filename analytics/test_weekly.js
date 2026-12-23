@@ -46,6 +46,28 @@ test("registered executor → isolated Python → only checked summary and stage
   expect(JSON.stringify(result)).not.toContain("EVALUATE")
 })
 
+test("Q6a reports safe column types and stops before requesting any more data", async () => {
+  const { run, source, calls } = fixture()
+  const original = source.execute
+  source.execute = async (...args) => {
+    const reply = await original(...args)
+    const table = JSON.parse(reply.content[0].text)
+    table.rows[0][4] = "830,0000"
+    table.rows[0][6] = null
+    table.rows[0][9] = "PRIVATE_AMOUNT"
+    return { content: JSON.stringify(table) }
+  }
+  const result = await run()
+  expect(result.status).toBe("BLOCKED")
+  expect(calls).toHaveLength(1)
+  expect(result.row_counts).toEqual({ Q6a: 1 })
+  expect(result.numeric_formats.Q6a.Revenue0).toEqual(["string:comma"])
+  expect(result.reason).toContain("GP0 (null)")
+  expect(result.reason).toContain("Cost1 (string:invalid)")
+  expect(JSON.stringify(result)).not.toContain("PRIVATE_")
+  expect(JSON.stringify(result)).not.toContain("830")
+})
+
 test("Build only; missing authorizer and revoked permission stop the chain", async () => {
   const { run, calls, context } = fixture()
   context.agent = "manager"

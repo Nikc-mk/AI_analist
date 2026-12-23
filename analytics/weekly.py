@@ -1,6 +1,7 @@
 """Cabinet fact pilot. JSON lines over private pipes; no network, files of data or model calls."""
 from collections import defaultdict
 from datetime import datetime
+from decimal import Decimal
 import json
 from math import fsum, isfinite
 import re
@@ -26,15 +27,73 @@ def equal(actual, expected, field):
         raise Block(f"Невязка {field}: детализация минус контроль = {actual - expected:.6f}")
 
 
-def number(x):
-    return type(x) in (float, int) and isfinite(x)
+WEEK_FIELDS = tuple(k + w for w in "01" for k in MEASURES) + ("DeltaGP",)
+COUNTS = ("FactRows", "CompleteRows")
+DAY_FIELDS = (*MEASURES, *COUNTS)
+
+
+def numeric_cell(value, count):
+    """Decode only unformatted numbers. Never echo a cell or infer grouping/scale."""
+    if value is None:
+        return None, "null"
+    if type(value) is int:
+        if abs(value) > 2**53 - 1:
+            return None, "integer:precision"
+        return value, "integer"
+    if type(value) is float:
+        if not isfinite(value):
+            return None, "number:nonfinite"
+        return (None if count else value), "float"
+    if not isinstance(value, str):
+        return None, {bool: "boolean", list: "array", dict: "object"}.get(type(value), "unknown")
+    if not value.strip():
+        return None, "string:empty"
+    if len(value) > 64 or not re.fullmatch(r"[+-]?[0-9]+(?:[.,][0-9]+)?", value):
+        return None, "string:invalid"
+    if "." not in value and "," not in value:
+        n = int(value)
+        if abs(n) > 2**53 - 1:
+            return None, "string:precision"
+        return n, "string:integer"
+    if count:
+        return None, "string:not_integer"
+    if re.fullmatch(r"[+-]?[1-9][0-9]{0,2}[.,][0-9]{3}", value):
+        return None, "string:ambiguous"
+    decimal = Decimal(value.replace(",", "."))
+    n = float(decimal)
+    if abs(n) > 2**53 - 1 or Decimal(str(n)) != decimal:
+        return None, "string:precision"
+    return (int(n) if n.is_integer() else n), "string:comma" if "," in value else "string:dot"
+
+
+def normalize_facts(rows, step, formats):
+    """Run after scope/schema validation; never convert IDs, dates or MCP metadata."""
+    fields = WEEK_FIELDS if step in ("Q6a", "Q6b") else DAY_FIELDS
+    kinds = {key: set() for key in fields}
+    errors = set()
+    for row in rows:
+        # Q6b may lack a whole week. A malformed cell is never evidence of absence.
+        nullable = set()
+        if step == "Q6b":
+            for w in "01":
+                week = [k + w for k in MEASURES]
+                if all(row[k] is None for k in week):
+                    nullable.update([*week, "DeltaGP"])
+        for key in fields:
+            parsed, kind = numeric_cell(row[key], key in COUNTS)
+            kinds[key].add(kind)
+            if parsed is None and not (key in nullable and kind == "null"):
+                errors.add(f"{key} ({kind})")
+            row[key] = parsed
+    formats[step] = {key: sorted(labels) for key, labels in kinds.items()}
+    if errors:
+        raise Block("Срез совпал. Недопустимый факт: " + ", ".join(sorted(errors)))
 
 
 def metrics(row, suffix=""):
     values = tuple(row[name + suffix] for name in MEASURES)
     if suffix and all(x is None for x in values):
         return None
-    check(all(map(number, values)), "BLANK или неверный тип факта")
     revenue, cost, gp, qty = values
     equal(revenue - cost, gp, "GP")
     return values
@@ -66,12 +125,11 @@ def table(data, step, scope):
     if step in ("Q6b", "items"):
         required.add(MACRO)
     if step in ("days", "items"):
-        required.update([DAY, *MEASURES, "FactRows", "CompleteRows"])
+        required.update([DAY, *DAY_FIELDS])
         if step == "items":
             required.add(ITEM)
     else:
-        required.update(k + w for w in "01" for k in MEASURES)
-        required.add("DeltaGP")
+        required.update(WEEK_FIELDS)
     check(isinstance(data.get("columns"), list), "MCP: нет заголовков")
     names = [column_name(c) for c in data["columns"]]
     check(len(names) == len(required) and set(names) == required, "MCP: неверная схема столбцов")
@@ -100,7 +158,6 @@ def weekly_rows(rows, total=False):
         if None in pair:
             check(not total and any(pair) and delta is None, "Пустая неделя или неверный DeltaGP")
         else:
-            check(number(delta), "Нет DeltaGP")
             equal(pair[1][2] - pair[0][2], delta, "DeltaGP")
             check(round(delta, 2) == p1.change([pair[0][2], pair[1][2]]), "DeltaGP расходится после округления")
             deltas[code] = delta
@@ -271,6 +328,7 @@ def summary(scope, days, total, macros, offers, observed, groups, inspect, delta
 def investigate(request, fetch):
     step = "input"
     counts = {}
+    formats = {}
     try:
         scope, days, inspect = parameters(request)
         step = "knowledge"
@@ -290,6 +348,7 @@ def investigate(request, fetch):
             check(version is None or type(version) is int or valid_name(version), "Некорректная версия данных")
             versions.add(version)
             check(len(versions) == 1, "Версия данных изменилась")
+            normalize_facts(rows, step, formats)
             if step == "Q6a":
                 totals_by_key, _ = weekly_rows(rows, total=True)
                 total = totals_by_key[None]
@@ -305,7 +364,7 @@ def investigate(request, fetch):
                 offers, observed, groups = detail(rows, scope, days, control, macros, total)
         step = "P1"
         result = summary(scope, days, total, macros, offers, observed, groups, inspect, deltas)
-        result.update(rules=rules, row_counts=counts, version_checked=None not in versions,
+        result.update(rules=rules, row_counts=counts, numeric_formats=formats, version_checked=None not in versions,
                       limits=["Только сверка загруженного факта, закрытие и допуск не подтверждены.",
                               "Нет данных ТМЗ. Нет плана, локальных ДРР и выкупаемости кабинета.",
                               "МАКРО и предложения не складывать. До 3 лидеров каждого знака, покрытие по полному составу.",
@@ -317,7 +376,7 @@ def investigate(request, fetch):
         reason = {"input": "Нужны CL / YD / DBS, точный кабинет, дата YYYY-MM-DD и до трёх МАКРО.",
                   "knowledge": "Проверьте карточки и указатель.",
                   "P1": "Не сошлись суммы, состав или покрытие P1."}.get(step, "Проверьте формат ответа MCP.")
-    return dict(status="BLOCKED", step=step, reason=reason, row_counts=counts)
+    return dict(status="BLOCKED", step=step, reason=reason, row_counts=counts, numeric_formats=formats)
 
 
 def send(**message):

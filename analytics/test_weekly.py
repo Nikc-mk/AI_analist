@@ -91,6 +91,87 @@ class Pilot(unittest.TestCase):
         self.assertFalse(unknown["found"])
         self.assertNotIn("rows", json.dumps(r))
 
+    def test_numeric_mcp_text_preserves_all_financial_checks(self):
+        baseline = self.run_case(fixture())
+        for separator in [".", ","]:
+            data = fixture()
+            for table in data.values():
+                for i, key in enumerate(table["columns"]):
+                    name = key.strip("[]")
+                    if name not in WEEK + DAY:
+                        continue
+                    for row in table["rows"]:
+                        if row[i] is not None:
+                            row[i] = str(row[i]) if name.startswith("Qty") or name.endswith("Rows") else f"{row[i]}{separator}0000"
+            r = self.run_case(data)
+            self.assertEqual(r["status"], "PRELIMINARY", r)
+            for key in ("totals", "checked_facts", "macro", "offers", "details", "flags"):
+                self.assertEqual(r[key], baseline[key])
+            kind = "string:comma" if separator == "," else "string:dot"
+            self.assertEqual(r["numeric_formats"]["Q6a"]["Revenue0"], [kind])
+            self.assertEqual(r["numeric_formats"]["Q6b"]["DeltaGP"], ["null", kind])
+            self.assertEqual(r["numeric_formats"]["items"]["FactRows"], ["string:integer"])
+
+    def test_invalid_facts_name_the_alias_and_type_without_values(self):
+        for value, label in [(None, "null"), (False, "boolean"), ("", "string:empty"),
+                             ("PRIVATE_TAG", "string:invalid"), ("1 234,56", "string:invalid"),
+                             ("1,234.56", "string:invalid"), ("1,234", "string:ambiguous"),
+                             ("1.234", "string:ambiguous"), ("1e45", "string:invalid"),
+                             ("NaN", "string:invalid"), ("Infinity", "string:invalid"),
+                             ("+12 ₽", "string:invalid"), ({"amount": 5}, "object"),
+                             ("1234567890123456.01", "string:precision"), ([], "array")]:
+            with self.subTest(label=label):
+                data = fixture()
+                data["Q6a"]["rows"][0][9] = value
+                r = self.run_case(data)
+                self.assertEqual(self.calls, ["Q6a"])
+                self.assertEqual(r["status"], "BLOCKED")
+                self.assertEqual(r["row_counts"], {"Q6a": 1})
+                self.assertIn("Cost1", r["reason"])
+                self.assertIn(label, r["reason"])
+                self.assertEqual(r["numeric_formats"]["Q6a"]["Cost1"], [label])
+                self.assertNotIn(REQUEST["cabinet"], str(r))
+                if isinstance(value, str) and value:
+                    self.assertNotIn(value, str(r))
+
+    def test_fractional_negative_and_zero_are_values_not_blank(self):
+        data = fixture()
+        for step, pos, columns in [("Q6a", 0, (5, 6, 12)), ("Q6b", 0, (6, 7, 13)),
+                                    ("days", 0, (6, 7)), ("items", 1, (8, 9))]:
+            row = data[step]["rows"][pos]
+            for idx, diff in zip(columns, (.25, -.25, .25)):
+                row[idx] = str(row[idx] + diff).replace(".", ",")
+        data["Q6b"]["rows"][2][11] = "0.0000"
+        r = self.run_case(data)
+        self.assertEqual(r["status"], "PRELIMINARY", r)
+        self.assertEqual(r["totals"]["delta_gp"], 27.25)
+        self.assertEqual(r["macro"]["loss_leaders"][0]["delta_gp"], -72.75)
+        self.assertEqual(r["offers"]["only_base"]["delta_gp"], -79.75)
+        self.assertEqual(r["macro"]["loss_leaders"][1]["gp"], [20, 0])
+
+    def test_numbers_are_not_coerced_in_identifiers_metadata_or_blank_weeks(self):
+        for field in ("row_count", "truncated"):
+            data = fixture()
+            data["Q6a"][field] = "1" if field == "row_count" else "false"
+            self.assertEqual(self.run_case(data)["status"], "BLOCKED")
+        for step, i, value, name in [("Q6b", 5, None, "Revenue0"), ("Q6a", 12, None, "DeltaGP"),
+                                     ("days", -2, "3.00", "FactRows"), ("items", -1, True, "CompleteRows"),
+                                     ("items", 9, None, "GP"), ("Q6a", 6, "310,01", "DeltaGP")]:
+            with self.subTest(step=step, field=name):
+                data = fixture()
+                data[step]["rows"][0][i] = value
+                r = self.run_case(data)
+                self.assertEqual(r["status"], "BLOCKED")
+                self.assertIn(name, r["reason"])
+        data = fixture()
+        data["Q6a"]["rows"][0][3] = None
+        r = self.run_case(data)
+        self.assertIn("кабинет", r["reason"])
+        self.assertNotIn("Q6a", r.get("numeric_formats", {}))
+        data = fixture()
+        data["Q6b"]["rows"][1][5] = ""
+        self.assertIn("Revenue0", self.run_case(data)["reason"])
+
     def test_template_parity_and_escaped_scope(self):
         source = (Path(__file__).parents[1]/"audit/first_checks.dax").read_text()
         scope, days, _ = parameters(REQUEST | dict(end_date="2026-12-20", cabinet="<Кабинет>"))

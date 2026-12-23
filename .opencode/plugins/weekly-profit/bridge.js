@@ -9,7 +9,7 @@ const sourceName = "ssas_execute_query"
 const files = ["knowledge/cards", "knowledge/INDEX.md", "knowledge/__init__.py",
   "analytics/__init__.py", "analytics/scope.py", "analytics/p1.py", "analytics/weekly.py", "analytics/weekly_dax.py"]
 const summaryKeys = ["status", "scope", "periods", "totals", "flags", "checked_facts", "macro",
-  "offers", "details", "rules", "row_counts", "version_checked", "limits"]
+  "offers", "details", "rules", "row_counts", "numeric_formats", "version_checked", "limits"]
 
 async function cardPaths(root) {
   for (const name of files) {
@@ -92,8 +92,8 @@ export async function weeklyProfit(root, input, context, source, authorize) {
         child.stdin.end()
         if (await wait(() => closed) !== 0) break
         if (msg.result.status === "BLOCKED") {
-          const { step, reason, row_counts } = msg.result
-          return { ...blocked(step, reason), row_counts }
+          const { step, reason, row_counts, numeric_formats } = msg.result
+          return { ...blocked(step, reason), row_counts, numeric_formats }
         }
         if (msg.result.status !== "PRELIMINARY" || audit.length !== stages.length ||
             !msg.result.checked_facts?.length || Object.keys(msg.result).some(key => !summaryKeys.includes(key))) break
