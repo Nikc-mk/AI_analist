@@ -11,7 +11,7 @@ REQUEST = dict(channel="CL", market="YD", end_date="2026-12-20")
 COLUMNS = ("Kind", "Канал", "Маркетплейс", "Схема работы", "Кабинет", "DayKey", "МАКРО код",
            "Revenue", "GP", "Qty", "Cost", "Created", "FactRows", "CompleteRows", "FunnelRows",
            "CreatedRows", "RawRevenue", "RawGP", "RawQty", "RawCost", "RawCreated",
-           "Buyout", "Markup", "Price", "FunnelEmpty")
+           "Buyout", "Markup", "Price", "FunnelEmpty", "SchemeBlank", "CabinetBlank")
 
 
 def fixture(end_date=date(2026, 12, 20)):
@@ -20,6 +20,8 @@ def fixture(end_date=date(2026, 12, 20)):
     def add(kind, day=None, **fields):
         record = {"Kind": kind, "Канал": "CL", "Маркетплейс": "YD",
                   "DayKey": int(day.strftime("%Y%m%d")) if day else None, **fields}
+        if kind in ("scope", "day"):
+            record.update(SchemeBlank=0, CabinetBlank=0)
         rows.append([record.get(c) for c in COLUMNS])
 
     for scheme, cabinet in [("DBS", "cab-a"), ("DBS", "cab-b"), ("FBS", "cab-c"), ("FBS", "cab-d")]:
@@ -217,6 +219,74 @@ class Market(unittest.TestCase):
         data["rows"].remove(rows(data, "scope", Кабинет="cab-b")[0])
         data["row_count"] -= 1
         self.assert_blocked(data)
+
+    def test_bad_keys_report_both_parts_and_independent_totals_in_any_order(self):
+        data = fixture()
+        data["rows"].sort(key=lambda row: row[0] != "total")
+        update(data["rows"][0], FunnelEmpty=1, FunnelRows=None, CreatedRows=None,
+               Created=None, RawCreated=None, Buyout=None)
+        update(rows(data, "scope")[0], Кабинет=None, CabinetBlank=1)
+        update(rows(data, "day")[0], **{"Схема работы": "private", "Кабинет": "cab-a ", "GP": 9654321})
+        update(rows(data, "day")[1], **{"Схема работы": None})
+        result = self.run_case(data)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["step"], "market")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(result["row_counts"], dict(scope=0, total=2, day=0, macro=0))
+        checks = result["scope_checks"]
+        self.assertEqual(checks["scope"], dict(rows_scanned=4, schemes=["DBS", "FBS"], cabinets=3,
+                         scheme_errors={}, cabinet_errors={"dax_blank": 1}))
+        self.assertEqual(checks["day"]["scheme_errors"], {"outside_matrix": 1, "wire_null": 1})
+        self.assertEqual(checks["day"]["cabinet_errors"], {"edge_space": 1})
+        self.assertEqual(checks["day"]["rows_scanned"], 28)
+        self.assertTrue(result["funnel_checks"]["base"]["empty"])
+        self.assertIsNone(result["funnel_checks"]["base"]["funnel_rows"])
+        self.assertEqual(result["funnel_checks"]["current"]["funnel_rows"], 7)
+        for w in result["funnel_checks"].values():
+            for name in ("sales_days", "funnel_days", "created_days", "funnel_sources"):
+                self.assertIsNone(w[name])
+        self.assertNotRegex(json.dumps(result), r'cab-a|9654321|private|"(totals|macro_profiles|rules)":')
+        data["rows"].reverse()
+        self.assertEqual(self.run_case(data), result)
+        q = self.calls[0][1]
+        for field in ("Схема работы", "Кабинет"):
+            self.assertEqual(q.count(f"ISBLANK('Справочник кабинеты'[{field}])"), 2)
+
+    def test_classify_key_defects_without_repairing_or_publishing_them(self):
+        for field, value, issue in [("Кабинет", "", "empty"), ("Кабинет", 9654321, "non_text"),
+                                    ("Кабинет", "private\u200b", "non_printable"),
+                                    ("Кабинет", "a"*151, "too_long"), ("Схема работы", "fbs", "case"),
+                                    ("Схема работы", "DBS ", "edge_space"),
+                                    ("Схема работы", "FBO", "outside_matrix")]:
+            with self.subTest(field=field, issue=issue):
+                data = fixture()
+                update(rows(data, "scope")[0], **{field: value})
+                result = self.run_case(data)
+                self.assertEqual(result["status"], "BLOCKED")
+                key = "cabinet_errors" if field == "Кабинет" else "scheme_errors"
+                self.assertEqual(result["scope_checks"]["scope"][key], {issue: 1})
+                self.assertNotRegex(json.dumps(result), r'9654321|private|cab-a|FBO')
+
+    def test_scope_error_never_licenses_unverified_weekly_diagnostics(self):
+        for wrong in [dict(DayKey=20261212), dict(Канал="ЕКОМ"), dict(Кабинет="private"),
+                      dict(FunnelRows="private"), dict(CabinetBlank=1)]:
+            data = fixture()
+            update(rows(data, "day")[0], Кабинет=None)
+            update(rows(data, "total")[0], **wrong)
+            result = self.run_case(data)
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertEqual(result["scope_checks"]["day"]["cabinet_errors"], {"wire_null": 1})
+            self.assertNotIn("funnel_checks", result)
+        bad = fixture()
+        update(rows(bad, "scope")[0], Кабинет=None)
+        update(rows(bad, "day")[0], Канал="ЕКОМ")
+        result = self.run_case(bad)
+        self.assertNotIn("scope_checks", result)
+        self.assertNotIn("funnel_checks", result)
+        for flag, issue in [(None, "invalid_flag"), (True, "invalid_flag"), (1, "dax_conflict")]:
+            data = fixture()
+            update(rows(data, "day")[0], SchemeBlank=flag)
+            self.assertEqual(self.run_case(data)["scope_checks"]["day"]["scheme_errors"], {issue: 1})
 
     def test_gaps_in_sales_and_orders_are_not_zero(self):
         for kind, fields in [("day", dict(Created=None)), ("day", dict(FunnelRows=2)),

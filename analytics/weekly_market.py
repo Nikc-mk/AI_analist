@@ -1,5 +1,5 @@
 """Reconcile a whole marketplace in memory, then release only the weekly overview."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from decimal import Decimal
 import json
 import re
@@ -7,7 +7,7 @@ import sys
 
 import knowledge
 from . import p1
-from .market_dax import COLUMNS, DAY_KEY, FIELDS, LIMIT, SALES, TOTAL_FIELDS, parameters, query
+from .market_dax import COLUMNS, DAY_KEY, FIELDS, KEY_FLAGS, LIMIT, SALES, TOTAL_FIELDS, parameters, query
 from .scope import DataVersionError, check_version, valid_name
 from .weekly import (Block, Discrepancy, check, exchange,
                      macro_code, numeric_cell, rounded, send, table_rows)
@@ -76,18 +76,80 @@ def validate_facts(row, kind):
                       MONEY_TOLERANCE if key == "Price" else Decimal("0.0001"))
 
 
-def split(data, scope, days, counts):
+def key_issue(value, blank_flag, schemes=None):
+    """Classify without repairing or echoing an unknown dimension value."""
+    blank, _ = numeric_cell(blank_flag, True)
+    if blank not in (0, 1):
+        return "invalid_flag"
+    if blank:
+        return "dax_blank" if value in (None, "") else "dax_conflict"
+    if value is None:
+        return "wire_null"
+    if not isinstance(value, str):
+        return "non_text"
+    if not value:
+        return "empty"
+    if value != value.strip():
+        return "edge_space"
+    if not value.isprintable():
+        return "non_printable"
+    if not valid_name(value):
+        return "too_long"
+    if schemes is not None and value not in schemes:
+        return "case" if value.upper() in schemes else "outside_matrix"
+
+
+def scope_checks(rows, scope):
+    channel, market, schemes = scope
+    checks = {}
+    for kind in ("scope", "day"):
+        scheme_errors, cabinet_errors = Counter(), Counter()
+        seen_schemes, cabinets = set(), set()
+        count = 0
+        for row in rows:
+            if row["Kind"] != kind:
+                continue
+            check((row[DIMS[0]], row[DIMS[1]]) == (channel, market), "Изменился канал или маркетплейс")
+            count += 1
+            scheme, cabinet = row[DIMS[2]], row[DIMS[3]]
+            issue = key_issue(scheme, row["SchemeBlank"], schemes)
+            if issue:
+                scheme_errors[issue] += 1
+            else:
+                seen_schemes.add(scheme)
+            issue = key_issue(cabinet, row["CabinetBlank"])
+            if issue:
+                cabinet_errors[issue] += 1
+            else:
+                cabinets.add(cabinet)
+        checks[kind] = dict(rows_scanned=count, schemes=sorted(seen_schemes), cabinets=len(cabinets),
+                            scheme_errors=dict(scheme_errors), cabinet_errors=dict(cabinet_errors))
+    if any(c["scheme_errors"] or c["cabinet_errors"] for c in checks.values()):
+        return checks
+
+
+def split(data, scope, days, counts, diagnostics):
     channel, market, schemes = scope
     groups = {k: {} for k in FIELDS}
     calendar = {day.strftime("%Y%m%d"): day for day in days}
-    for row in table_rows(data, set(COLUMNS), LIMIT):
+    rows = list(table_rows(data, set(COLUMNS), LIMIT))
+    issues = scope_checks(rows, scope)
+    if issues:
+        diagnostics["scope_checks"] = issues
+    for row in rows:
         kind = row["Kind"]
         check(kind in groups, "Неизвестная часть ответа")
-        check((row[DIMS[0]], row[DIMS[1]]) == (channel, market), "Изменился канал или маркетплейс")
+        if kind not in ("scope", "day"):
+            check((row[DIMS[0]], row[DIMS[1]]) == (channel, market), "Изменился канал или маркетплейс")
+            check(all(row[k] is None for k in KEY_FLAGS), "Лишний признак ключа в части " + kind)
+    if issues:
+        # An invalid breakdown is never used for aggregation. Only the two
+        # independent weekly ROWs can still supply technical observations.
+        rows = [r for r in rows if r["Kind"] == "total"]
+    for row in rows:
+        kind = row["Kind"]
         scheme, cabinet = row[DIMS[2]], row[DIMS[3]]
-        if kind in ("scope", "day"):
-            check(scheme in schemes and valid_name(cabinet), "Неверная схема или кабинет")
-        else:
+        if kind not in ("scope", "day"):
             check(scheme is None and cabinet is None, "Лишний фильтр кабинета или схемы")
         if kind != "macro":
             check(row[MACRO] is None, "Лишний фильтр МАКРО")
@@ -122,10 +184,13 @@ def split(data, scope, days, counts):
         groups[kind][key] = row
         counts[kind] += 1
 
-    # Validate the entire slice before reporting even technical coverage. UNION
-    # does not guarantee that the two weekly totals precede the daily rows.
-    roster = groups["scope"]
     check(set(groups["total"]) == {days[6], days[13]}, "Нужны два итога с верными датами")
+    if issues:
+        diagnostics["funnel_checks"] = funnel_checks(groups, days, totals_only=True)
+        rejected = [f"{name} ({part})" for part, detail in issues.items()
+                    for field, name in (("scheme_errors", "схема"), ("cabinet_errors", "кабинет")) if detail[field]]
+        raise Block("Отклонены ключи: " + ", ".join(rejected) + ". По воронке доступны только признаки недельных итогов.")
+    roster = groups["scope"]
     check({s for s, _ in roster} == set(schemes), "Не подтверждены все схемы площадки")
     if (channel, market) == ("CL", "YD"):
         check(len({c for _, c in roster}) == 4, "Для CL YD не подтверждены четыре кабинета")
@@ -133,13 +198,12 @@ def split(data, scope, days, counts):
     return groups
 
 
-def funnel_checks(groups, days):
+def funnel_checks(groups, days, *, totals_only=False):
     """Technical observations only. Never copy a measure, cabinet or source row."""
     result = {}
     for label, start in (("base", 0), ("current", 7)):
         week = days[start:start+7]
         total = groups["total"][week[-1]]
-        daily = [(d, s, c, r) for (d, s, c), r in groups["day"].items() if d in week]
         empty = total["FunnelEmpty"]
         result[label] = dict(
             empty=None if empty is None else bool(empty),
@@ -147,11 +211,16 @@ def funnel_checks(groups, days):
             created_present=total["Created"] is not None, raw_created_present=total["RawCreated"] is not None,
             buyout_present=total["Buyout"] is not None,
             sales_rows_complete=bool(total["FactRows"]) and total["FactRows"] == total["CompleteRows"],
-            sales_days=len({d for d, _, _, r in daily if r["FactRows"]}),
-            funnel_days=len({d for d, _, _, r in daily if r["FunnelRows"]}),
-            created_days=len({d for d, _, _, r in daily if r["Created"] is not None}),
-            funnel_sources=len({(s, c) for _, s, c, r in daily if r["FunnelRows"]}),
+            sales_days=None, funnel_days=None, created_days=None, funnel_sources=None,
         )
+        if not totals_only:
+            daily = [(d, s, c, r) for (d, s, c), r in groups["day"].items() if d in week]
+            result[label].update(
+                sales_days=len({d for d, _, _, r in daily if r["FactRows"]}),
+                funnel_days=len({d for d, _, _, r in daily if r["FunnelRows"]}),
+                created_days=len({d for d, _, _, r in daily if r["Created"] is not None}),
+                funnel_sources=len({(s, c) for _, s, c, r in daily if r["FunnelRows"]}),
+            )
     return result
 
 
@@ -325,7 +394,7 @@ def investigate(request, fetch):
         data = fetch(step, query(scope, days), LIMIT)
         check(isinstance(data, dict), "MCP: неверный формат ответа")
         check_version(set(), data.get("data_version"))
-        groups = split(data, scope, days, counts)
+        groups = split(data, scope, days, counts, diagnostics)
         # Do not let a sales error in the first returned row hide a missing
         # funnel in the other week. The two sources have independent controls.
         for kind in ("total", "day"):

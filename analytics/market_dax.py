@@ -10,7 +10,8 @@ DAY_FIELDS = (*SALES, "Created", "FactRows", "CompleteRows", "FunnelRows", "Crea
 TOTAL_FIELDS = (*DAY_FIELDS, *("Raw" + k for k in SALES), "RawCreated", "Buyout", "Markup", "Price", "FunnelEmpty")
 FIELDS = {"scope": (), "total": TOTAL_FIELDS, "day": DAY_FIELDS, "macro": MACRO_FIELDS}
 DAY_KEY = "DayKey"
-COLUMNS = ("Kind", *DIMS, DAY_KEY, MACRO, *TOTAL_FIELDS)
+KEY_FLAGS = ("SchemeBlank", "CabinetBlank")
+COLUMNS = ("Kind", *DIMS, DAY_KEY, MACRO, *TOTAL_FIELDS, *KEY_FLAGS)
 
 
 def parameters(request):
@@ -62,6 +63,10 @@ def query(scope, days):
         # UNION matches by position. Keep a single ordered schema, with BLANK
         # placeholders outside SUMMARIZECOLUMNS so they cannot create empty groups.
         values = {"Kind": f'"{kind}"', **fields}
+        if kind in ("scope", "day"):
+            # Observe the actual dimension keys before UNION and serialization.
+            for flag, key in zip(KEY_FLAGS, DIMS[2:], strict=True):
+                values[flag] = f"IF(ISBLANK({fields[key]}), 1, 0)"
         if DAY in fields:
             # Encode the actual calendar value before UNION or the client can
             # coerce DateTime. Blank and non-midnight values must fail validation.

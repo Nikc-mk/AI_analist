@@ -32,8 +32,28 @@ function hasAmounts(value) {
     Object.entries(value).some(([key, child]) => amounts.has(key) || hasAmounts(child))
 }
 
-function validFunnelChecks(checks) {
-  const count = n => Number.isSafeInteger(n) && n >= 0
+const count = n => Number.isSafeInteger(n) && n >= 0
+
+function validMarketCounts(counts) {
+  const parts = ["scope", "total", "day", "macro"]
+  return counts && Object.keys(counts).length === parts.length && parts.every(k => count(counts[k])) &&
+    Object.values(counts).reduce((a, b) => a + b, 0) <= 10000
+}
+
+function validScopeChecks(checks) {
+  const codes = new Set(["invalid_flag", "dax_blank", "dax_conflict", "wire_null", "non_text",
+    "empty", "edge_space", "non_printable", "too_long", "case", "outside_matrix"])
+  const errors = (obj, rows) => obj && typeof obj === "object" && !Array.isArray(obj) &&
+    Object.entries(obj).every(([key, n]) => codes.has(key) && count(n) && n > 0) &&
+    Object.values(obj).reduce((a, b) => a + b, 0) <= rows
+  return checks && Object.keys(checks).length === 2 && [checks.scope, checks.day].every(part =>
+    part && Object.keys(part).length === 5 && count(part.rows_scanned) && part.rows_scanned <= 10000 &&
+    count(part.cabinets) && part.cabinets <= part.rows_scanned && Array.isArray(part.schemes) &&
+    part.schemes.length <= 4 && part.schemes.every(s => ["DBS", "FBS", "FBO", "FBP"].includes(s)) &&
+    errors(part.scheme_errors, part.rows_scanned) && errors(part.cabinet_errors, part.rows_scanned))
+}
+
+function validFunnelChecks(checks, totalsOnly) {
   const flags = ["created_present", "raw_created_present", "buyout_present", "sales_rows_complete"]
   const counters = ["funnel_rows", "created_rows"]
   const days = ["sales_days", "funnel_days", "created_days"]
@@ -41,7 +61,8 @@ function validFunnelChecks(checks) {
   return checks && Object.keys(checks).length === 2 && [checks.base, checks.current].every(w =>
     w && Object.keys(w).length === size && (w.empty === null || typeof w.empty === "boolean") &&
     flags.every(k => typeof w[k] === "boolean") && counters.every(k => w[k] === null || count(w[k])) &&
-    days.every(k => count(w[k]) && w[k] <= 7) && count(w.funnel_sources) && w.funnel_sources <= 10000)
+    (totalsOnly ? [...days, "funnel_sources"].every(k => w[k] === null)
+      : days.every(k => count(w[k]) && w[k] <= 7) && count(w.funnel_sources) && w.funnel_sources <= 10000))
 }
 
 async function cardPaths(root, files) {
@@ -135,6 +156,7 @@ async function run(spec, root, input, context, source, authorize) {
         child.stdin.end()
         if (await wait(() => closed) !== 0) break
         if (msg.result.output_mode !== mode || (mode === "percent_only" && hasAmounts(msg.result))) break
+        if (spec === market && !validMarketCounts(msg.result.row_counts)) break
         if (msg.result.status === "BLOCKED") {
           const { step, reason, row_counts, numeric_formats, gp_checks } = msg.result
           if (mode === "percent_only" || spec === market) {
@@ -144,9 +166,14 @@ async function run(spec, root, input, context, source, authorize) {
               ? reason : "Проверка не пройдена. См. этап, типы полей и результаты сверки."
             if (spec === market) {
               const result = { ...blocked(step, safe), row_counts }
+              const scope = msg.result.scope_checks
+              if (scope !== undefined) {
+                if (step !== "market" || !validScopeChecks(scope)) break
+                result.scope_checks = scope
+              }
               const checks = msg.result.funnel_checks
               if (checks !== undefined) {
-                if (!["market", "reconcile"].includes(step) || !validFunnelChecks(checks)) break
+                if (!["market", "reconcile"].includes(step) || !validFunnelChecks(checks, scope !== undefined)) break
                 result.funnel_checks = checks
               }
               return result

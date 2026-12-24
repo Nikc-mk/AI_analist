@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
+import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import * as bridge from "../.opencode/plugins/weekly-profit/bridge.js"
 
@@ -120,4 +122,51 @@ test("a missing weekly funnel counter returns only safe checks from the same SSA
   })
   expect(result.reason).toContain("FunnelRows")
   expect(JSON.stringify(result)).not.toMatch(/9654321|PRIVATE_|cab-a|private-version|"(rows|totals|profiles|Created|RawCreated)":/)
+})
+
+test("scope and weekly checks coexist without daily conclusions or raw identifiers", async () => {
+  const data = structuredClone(table)
+  data.rows.find(r => r[0] === "scope")[4] = "private-cabinet "
+  data.rows.find(r => r[0] === "day")[3] = "private-scheme"
+  data.rows.find(r => r[0] === "total")[data.columns.indexOf("[FunnelRows]")] = null
+  const { run, calls } = fixture(data)
+  const result = await run()
+  expect(calls).toHaveLength(1)
+  expect(result).toMatchObject({
+    status: "BLOCKED", step: "market", output_mode: "percent_only",
+    scope_checks: {
+      scope: { cabinet_errors: { edge_space: 1 } }, day: { scheme_errors: { outside_matrix: 1 } },
+    },
+    funnel_checks: {
+      base: { funnel_rows: null, sales_days: null, created_days: null },
+      current: { funnel_rows: 7, funnel_days: null, funnel_sources: null },
+    },
+  })
+  expect(JSON.stringify(result)).not.toMatch(/private|PRIVATE_|cab-a|"(rows|totals|profiles|Created|RawCreated)":/)
+})
+
+test("unexpected diagnostic fields from a damaged market worker never reach the model", async () => {
+  const dir = await mkdtemp(resolve(tmpdir(), "market-worker-"))
+  try {
+    const { context, source } = fixture()
+    await mkdir(resolve(dir, "analytics"))
+    await mkdir(resolve(dir, "knowledge"))
+    for (const name of ["knowledge/cards", "knowledge/__init__.py", "knowledge/INDEX.md", "analytics/__init__.py",
+      "analytics/weekly.py", "analytics/weekly_dax.py", "analytics/weekly_output.py", "analytics/p1.py",
+      "analytics/scope.py", "analytics/market_dax.py"]) {
+      await cp(resolve(root, name), resolve(dir, name), { recursive: true })
+    }
+    const counts = { scope: 0, total: 2, day: 0, macro: 0 }
+    for (const invalid of [{ row_counts: { ...counts, extra: "PRIVATE_VALUE" } },
+      { scope_checks: { scope: { cabinet_errors: { PRIVATE_VALUE: 1 } }, day: {} } }]) {
+      const out = { result: { status: "BLOCKED", step: "market", reason: "Ошибка", output_mode: "percent_only",
+        row_counts: counts, ...invalid } }
+      await writeFile(resolve(dir, "analytics/weekly_market.py"), `print(${JSON.stringify(JSON.stringify(out))})\n`)
+      const blocked = await bridge.weeklyMarket(dir, request, context, source, async () => {})
+      expect(JSON.stringify(blocked)).not.toContain("PRIVATE_VALUE")
+      expect(blocked).toMatchObject({ status: "BLOCKED", step: "worker" })
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
