@@ -1,0 +1,328 @@
+"""Synthetic SSAS results for a market, including centrally recorded orders."""
+from datetime import date, timedelta
+import json
+import unittest
+
+
+REQUEST = dict(channel="CL", market="YD", end_date="2026-12-20")
+COLUMNS = ("Kind", "Канал", "Маркетплейс", "Схема работы", "Кабинет", "Дата", "МАКРО код",
+           "Revenue", "GP", "Qty", "Cost", "Created", "FactRows", "CompleteRows", "FunnelRows",
+           "CreatedRows", "RawRevenue", "RawGP", "RawQty", "RawCost", "RawCreated",
+           "Buyout", "Markup", "Price")
+
+
+def fixture():
+    rows = []
+
+    def add(kind, day=None, **fields):
+        record = {"Kind": kind, "Канал": "CL", "Маркетплейс": "YD", "Дата": day, **fields}
+        rows.append([record.get(c) for c in COLUMNS])
+
+    for scheme, cabinet in [("DBS", "cab-a"), ("DBS", "cab-b"), ("FBS", "cab-c"), ("FBS", "cab-d")]:
+        add("scope", **{"Схема работы": scheme, "Кабинет": cabinet})
+    for w in (0, 1):
+        end = date(2026, 12, 13) + timedelta(days=7*w)
+        # Per day: 100 → 150 turnover, 30 → 33 GP, 2 → 3 units. Cost is an estimate.
+        rev, gp, qty, cost, orders = (150, 33, 3, 110, 150) if w else (100, 30, 2, 75, 125)
+        add("total", str(end), Revenue=7*rev, GP=7*gp, Qty=7*qty, Cost=7*cost, Created=7*orders,
+            RawRevenue=7*rev, RawGP=7*gp, RawQty=7*qty, RawCost=7*cost, RawCreated=7*orders,
+            Buyout=rev/orders, Markup=gp/cost, Price=rev/qty,
+            FactRows=21, CompleteRows=21, FunnelRows=7, CreatedRows=7)
+        for i in range(7):
+            d = str(end-timedelta(days=i)) + "T00:00:00"
+            add("day", d, Revenue=rev-20, GP=gp-5, Qty=qty-1, Cost=cost-10, Created=orders,
+                FactRows=2, CompleteRows=2, FunnelRows=1, CreatedRows=1,
+                **{"Схема работы": "DBS", "Кабинет": "cab-a"})
+            add("day", d, Revenue=20, GP=5, Qty=1, Cost=10, FactRows=1, CompleteRows=1,
+                **{"Схема работы": "FBS", "Кабинет": "cab-c"})
+            for key, r, g in [("A", rev-40, 8 if w else 20), ("B", 25, 20 if w else 5),
+                              ("new" if w else None, 15, 5)]:
+                add("macro", d, **{"МАКРО код": key}, Revenue=r, GP=g, RawRevenue=r, RawGP=g, FactRows=1)
+    return dict(columns=[f"[{c}]" for c in COLUMNS], rows=rows, row_count=len(rows),
+                truncated=False, data_version="private-version")
+
+
+def rows(data, kind, **filters):
+    return [r for r in data["rows"] if r[0] == kind and all(r[COLUMNS.index(k)] == v for k, v in filters.items())]
+
+
+def update(row, **values):
+    for k, v in values.items():
+        row[COLUMNS.index(k)] = v
+
+
+class Market(unittest.TestCase):
+    def run_case(self, data=None, **params):
+        from .weekly_market import investigate
+        self.calls = []
+
+        def fetch(step, query, limit):
+            self.calls.append((step, query, limit))
+            return fixture() if data is None else data
+
+        return investigate(REQUEST | params, fetch)
+
+    def test_pair_and_all_macros(self):
+        result = self.run_case(output_mode="full")
+        self.assertEqual(result["status"], "PRELIMINARY", result)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(result["version_checked"])
+        self.assertEqual(result["periods"], [["2026-12-07", "2026-12-13"], ["2026-12-14", "2026-12-20"]])
+        self.assertEqual(result["scope"]["cabinet_count"], 4)
+        self.assertEqual(result["scope"]["schemes"], ["DBS", "FBS"])
+        t = result["totals"]
+        self.assertEqual(t["revenue"], [700, 1050])
+        self.assertEqual(t["created_revenue"], [875, 1050])
+        self.assertEqual(t["gp"], [210, 231])
+        self.assertEqual(t["qty"], [14, 21])
+        self.assertEqual(t["average_price"], [50, 50])
+        self.assertEqual(t["buyout_pct"], [80, 100])
+        self.assertEqual(t["buyout_change_pp"], 20)
+        self.assertEqual(t["markup_pct"], [40, 30])
+        self.assertEqual(t["markup_change_pp"], -10)
+        self.assertEqual(t["gp_minus_revenue_growth_pp"], -40)
+        profiles = {p["key"]: p for p in result["macro"]["profiles"]}
+        self.assertEqual(set(profiles), {"A", "B", None, "new"})
+        self.assertEqual(profiles["A"]["gp_growth_pct"], -60)
+        self.assertEqual(profiles["A"]["gp_growth_contribution_pp"], -40)
+        self.assertEqual(profiles["B"]["revenue_growth_pct"], 0)
+        self.assertEqual(profiles[None]["gp"], [35, None])
+        self.assertEqual(profiles["new"]["presence"], "only_current")
+        self.assertIsNone(profiles["new"]["gp_growth_pct"])
+        self.assertEqual(result["macro"]["share"], 1)
+        self.assertEqual(result["macro"]["selected"], 2)
+
+    def test_six_markets_keep_their_own_matrix_and_one_statement(self):
+        from .scope import MATRIX
+        self.assertEqual(len(MATRIX), 6)
+        for (c, m), choices in MATRIX.items():
+            with self.subTest(channel=c, market=m):
+                data = fixture()
+                for r in data["rows"]:
+                    r[1:3] = [c, m]
+                    if r[4]:
+                        r[3] = choices["abcd".index(r[4][-1]) % len(choices)]
+                for i, r in enumerate(rows(data, "day", Кабинет="cab-c")):
+                    j = 1 + (i % 7) % 3
+                    r[3:5] = [choices[j % len(choices)], "cab-" + "abcd"[j]]
+                data["rows"].reverse()
+                result = self.run_case(data, channel=c, market=m)
+                self.assertEqual(result["status"], "PRELIMINARY", result)
+                self.assertEqual(result["scope"]["schemes"], list(choices))
+                self.assertEqual("CL-YD-001" in result["rules"], (c, m) == ("CL", "YD"))
+                self.assertTrue({"WEEK-01", "GP-01", "FUN-01", "SALES-01"} <= result["rules"].keys())
+                self.assertNotIn("ADS-02", result["rules"])
+                self.assertEqual(len(self.calls), 1)
+                _, q, _ = self.calls[0]
+                self.assertEqual(q.count("EVALUATE"), 1)
+                self.assertIn(f"""TREATAS({{"{c}"}}, 'Справочник кабинеты'[Канал])""", q)
+                self.assertIn(f"""TREATAS({{"{m}"}}, 'Справочник кабинеты'[Маркетплейс])""", q)
+                self.assertEqual({s for s in ("FBO", "FBP", "FBS", "DBS") if f'"{s}"' in q}, set(choices))
+                for measure in ("Оборот факт API, руб", "Оборот созданный API, руб", "Прибыль валовая факт API, руб",
+                                "Оборот факт API, шт", "Выкупаемость факт API, %", "Наценка API, %", "Средняя цена"):
+                    self.assertIn(f"[{measure}]", q)
+                for unsafe in ("TOPN", "Товар_Но", "по РК", "План продажи", "Остатки", "cab-a"):
+                    self.assertNotIn(unsafe, q)
+
+    def test_unknown_filters_bad_dates_and_modes_never_reach_ssas(self):
+        for options in [dict(channel="ECOM"), dict(market="WB "), dict(channel=["CL"]), dict(end_date="2026-02-29"),
+                        dict(end_date="20261220"), dict(end_date='2026-12-20"'), dict(scheme=""), dict(cabinet=None),
+                        dict(output_mode=None), dict(output_mode="unknown"), dict(macro="A"), dict(data_version="v")]:
+            with self.subTest(options=options):
+                self.assertEqual(self.run_case(**options)["status"], "BLOCKED")
+                self.assertFalse(self.calls)
+
+    def test_reference_week_crosses_the_year_and_no_version_is_explicit(self):
+        data = fixture()
+        del data["data_version"]
+        for row in data["rows"]:
+            if row[5]:
+                row[5] = str(date.fromisoformat(row[5][:10]) + timedelta(days=18))
+        r = self.run_case(data, end_date="2027-01-07")
+        self.assertFalse(r["version_checked"])
+        self.assertEqual(r["periods"], [["2026-12-25", "2026-12-31"], ["2027-01-01", "2027-01-07"]])
+        self.assertIn("DATE(2026, 12, 25), DATE(2026, 12, 31)", self.calls[0][1])
+        self.assertIn("DATE(2027, 1, 1), DATE(2027, 1, 7)", self.calls[0][1])
+
+    def assert_blocked(self, data, **params):
+        result = self.run_case(data, **params)
+        self.assertEqual(result["status"], "BLOCKED", result)
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse({"totals", "rules", "macro", "rows"} & result.keys())
+        self.assertNotIn("private", json.dumps(result))
+
+    def test_invalid_transport_and_shape(self):
+        for patch in [dict(error="private"), dict(truncated=True), dict(truncated=0), dict(environment="TEST"),
+                      dict(source="fixture"), dict(row_count=True), dict(row_count=1), dict(data_version=False),
+                      dict(columns=["[GP]"] * len(COLUMNS)), dict(rows=[])]:
+            self.assert_blocked(fixture() | patch)
+        for kind in ("total", "day", "macro", "scope"):
+            data = fixture()
+            data["rows"].append(rows(data, kind)[0])
+            data["row_count"] += 1
+            self.assert_blocked(data)
+
+    def test_scope_and_calendar_are_checked_even_when_amounts_match(self):
+        for kind, change in [("day", {"Кабинет": "private"}), ("scope", {"Схема работы": "FBP"}),
+                             ("macro", {"Канал": "ЕКОМ"}), ("total", {"Маркетплейс": "WB"}),
+                             ("total", {"Дата": "2026-12-12"}), ("day", {"Дата": "2026-12-07T01:00:00"}),
+                             ("macro", {"Дата": "2026-12-21"}), ("macro", {"МАКРО код": " "}),
+                             ("macro", {"МАКРО код": 1}), ("day", {"МАКРО код": "A"})]:
+            data = fixture()
+            update(rows(data, kind)[0], **change)
+            self.assert_blocked(data)
+        data = fixture()
+        data["rows"].remove(rows(data, "scope", Кабинет="cab-b")[0])
+        data["row_count"] -= 1
+        self.assert_blocked(data)
+
+    def test_gaps_in_sales_and_orders_are_not_zero(self):
+        for kind, fields in [("day", dict(Created=None)), ("day", dict(FunnelRows=2)),
+                             ("day", dict(Created=None, FunnelRows=None, CreatedRows=None)),
+                             ("day", dict(CompleteRows=1)), ("macro", dict(FactRows=2)),
+                             ("macro", dict(GP=None)), ("total", dict(FactRows=22, CompleteRows=22)),
+                             ("total", dict(FunnelRows=8, CreatedRows=8))]:
+            data = fixture()
+            update(rows(data, kind)[0], **fields)
+            self.assert_blocked(data)
+
+    def test_all_direct_measures_and_denominators_are_checked(self):
+        for name in ("RawRevenue", "RawGP", "RawQty", "RawCost", "RawCreated", "Markup", "Buyout", "Price"):
+            data = fixture()
+            update(rows(data, "total")[0], **{name: 7654321})
+            self.assert_blocked(data)
+            self.assertNotIn("7654321", json.dumps(self.run_case(data)))
+        for value in (True, "1,234", "private", float("inf"), None):
+            data = fixture()
+            update(rows(data, "macro")[0], RawGP=value)
+            self.assert_blocked(data)
+        data = fixture()
+        update(rows(data, "total")[0], Markup="0,4001", RawGP="210,0100", Buyout="0.8000")
+        self.assertEqual(self.run_case(data)["status"], "PRELIMINARY")
+        for name, value in [("RawQty", 14.001), ("Markup", 0.40011), ("RawGP", 210.01001)]:
+            invalid = fixture()
+            update(rows(invalid, "total")[0], **{name: value})
+            self.assert_blocked(invalid)
+
+    def test_no_hidden_cancellation_between_days_or_macros(self):
+        data = fixture()
+        a = rows(data, "macro", **{"МАКРО код": "A"})
+        update(a[0], GP=21, RawGP=21)
+        update(a[1], GP=19, RawGP=19)
+        self.assert_blocked(data)
+        data = fixture()
+        update(rows(data, "macro")[0], Revenue=59)
+        update(rows(data, "macro")[1], Revenue=26)
+        self.assert_blocked(data)
+        data = fixture()
+        for r in rows(data, "macro", **{"МАКРО код": "A"})[:7]:
+            update(r, GP=20.005, RawGP=20.005)
+        self.assert_blocked(data)
+
+    def test_zero_denominator_negative_quantity_and_buyout_over_one_hundred(self):
+        data = fixture()
+        for r in rows(data, "day", Кабинет="cab-a")[:7]:
+            update(r, Created=0, Cost=-10, Qty=-2)
+        update(rows(data, "total")[0], Created=0, RawCreated=0, Buyout=None, Cost=0, RawCost=0,
+               Markup=None, Qty=-7, RawQty=-7, Price=-100)
+        for r in rows(data, "day", Кабинет="cab-a")[7:]:
+            update(r, Created=120)
+        update(rows(data, "total")[1], Created=840, RawCreated=840, Buyout=1.25)
+        t = self.run_case(data, output_mode="full")["totals"]
+        self.assertEqual(t["buyout_pct"], [None, 125])
+        self.assertEqual(t["markup_pct"], [None, 30])
+        self.assertEqual(t["average_price"], [None, 50])
+        for k in ("qty_growth_pct", "created_revenue_growth_pct", "average_price_growth_pct",
+                  "markup_change_pp", "buyout_change_pp"):
+            self.assertIsNone(t[k])
+        update(rows(data, "total")[0], Buyout=0)
+        self.assert_blocked(data)
+
+    def test_only_order_cabinet_keeps_created_turnover_without_adding_sales(self):
+        data = fixture()
+        for row in rows(data, "day", Кабинет="cab-a"):
+            other = row.copy()
+            update(other, Кабинет="cab-b", FactRows=None, CompleteRows=None, Revenue=None,
+                   Qty=None, GP=None, Cost=None)
+            update(row, Created=None, FunnelRows=None, CreatedRows=None)
+            data["rows"].append(other)
+            data["row_count"] += 1
+        self.assertEqual(self.run_case(data)["totals"]["buyout_pct"], [80, 100])
+
+    def test_default_does_not_report_any_monetary_field(self):
+        r = self.run_case()
+        self.assertEqual(r["output_mode"], "percent_only")
+        self.assertNotRegex(json.dumps(r), r'cab-a|private-version|"(rows|revenue|gp|cost|average_price|created_revenue|delta_gp|delta_revenue|delta_created_revenue|delta_average_price|declines|offsets|checked_facts)"\s*:')
+        self.assertEqual(r["macro"]["profiles"][0]["delta_gp_sign"], -1)
+
+    def test_orders_do_not_establish_that_a_scheme_has_sales(self):
+        data = fixture()
+        for r in rows(data, "day", Кабинет="cab-c"):
+            update(r, **{"Схема работы": "DBS", "Кабинет": "cab-b"})
+        for r in rows(data, "day", Кабинет="cab-a"):
+            other = r.copy()
+            update(other, **{"Схема работы": "FBS", "Кабинет": "cab-c"}, FactRows=None, CompleteRows=None,
+                   Revenue=None, GP=None, Cost=None, Qty=None)
+            update(r, Created=None, FunnelRows=None, CreatedRows=None)
+            data["rows"].append(other)
+            data["row_count"] += 1
+        self.assert_blocked(data)
+
+    def test_central_created_turnover_cannot_be_split_across_cl_yd_cabinets(self):
+        data = fixture()
+        update(rows(data, "day", Кабинет="cab-a")[0], Created=105)
+        update(rows(data, "day", Кабинет="cab-c")[0], Created=20, FunnelRows=1, CreatedRows=1)
+        update(rows(data, "total")[0], FunnelRows=8, CreatedRows=8)
+        self.assert_blocked(data)
+
+    def test_opposite_cent_errors_must_not_accumulate_within_macros(self):
+        for field in ("GP", "Revenue"):
+            data = fixture()
+            for r in rows(data, "macro")[:6]:
+                if r[6] in ("A", "B"):
+                    r[COLUMNS.index(field)] += .01 if r[6] == "A" else -.01
+            self.assert_blocked(data)
+
+    def test_subcent_declines_and_precision_across_the_tolerance_boundary(self):
+        from decimal import Decimal as D
+        from .weekly_market import profiles
+        base = dict(Revenue=D(50), GP=D(10))
+        current = dict(Revenue=D(50), GP=D("9.996"))
+        detail = {k: [base, current] for k in "CAB"}
+        total = [dict(Revenue=D(150), GP=D(30)), dict(Revenue=D(150), GP=D("29.988"))]
+        m = profiles(total, detail, False)
+        self.assertEqual(m["selected"], 3)
+        self.assertEqual(m["share"], 1)
+        self.assertEqual([p["delta_gp_sign"] for p in m["profiles"]], [-1, -1, -1])
+        a = dict(Revenue=D(300), GP=D("100.0041"))
+        control = dict(Revenue=D(300), GP=D("100.0131"))
+        m = profiles([control, control], {"A": [a, a]}, False)
+        self.assertIsNone(m["share"])
+        self.assertEqual(m["selected"], 0)
+
+    def test_many_categories_stay_complete_or_fail_without_partial_output(self):
+        data = fixture()
+        for r in rows(data, "macro"):
+            for i in range(4):
+                other = r.copy()
+                other[6] = f"M{len(data['rows'])}"
+                update(other, Revenue=0, RawRevenue=0, GP=0, RawGP=0)
+                data["rows"].append(other)
+        data["row_count"] = len(data["rows"])
+        for r in rows(data, "day", Кабинет="cab-a"):
+            update(r, FactRows=14, CompleteRows=14)
+        for r in rows(data, "total"):
+            update(r, FactRows=105, CompleteRows=105)
+        for mode in ("full", "percent_only"):
+            result = self.run_case(data, output_mode=mode)
+            self.assertEqual(result["status"], "PRELIMINARY")
+            m = result["macro"]
+            self.assertEqual(len(m["profiles"]), 172)
+            decoded = [dict(zip(m["profile_fields"], row, strict=True)) for row in m["profiles"]]
+            self.assertEqual(len({p["key"] for p in decoded}), m["count"])
+            self.assertEqual("gp" in decoded[0], mode == "full")
+            self.assertEqual(next(p for p in decoded if p["key"] == "A")["gp_growth_pct"], -60)
+        for r in rows(data, "macro"):
+            if r[6]:
+                r[6] = "猫"*140 + r[6]
+        self.assert_blocked(data)

@@ -149,7 +149,7 @@ def column_name(column):
     return name
 
 
-def table(data, step, scope):
+def table_rows(data, required, limit):
     check(isinstance(data, dict) and not data.get("error") and not data.get("isError"), "MCP: ошибка источника")
     check(data.get("truncated") is False,
           "MCP: ответ усечён или полнота неизвестна")
@@ -157,7 +157,16 @@ def table(data, step, scope):
           "MCP: другой источник")
     rows = data.get("rows")
     check(isinstance(rows, list) and type(data.get("row_count")) is int
-          and 0 < len(rows) == data["row_count"] <= LIMITS[step], "MCP: нет строк или неверный row_count")
+          and 0 < len(rows) == data["row_count"] <= limit, "MCP: нет строк или неверный row_count")
+    check(isinstance(data.get("columns"), list), "MCP: нет заголовков")
+    names = [column_name(c) for c in data["columns"]]
+    check(len(names) == len(required) and set(names) == required, "MCP: неверная схема столбцов")
+    for raw in rows:
+        check(isinstance(raw, list) and len(raw) == len(names), "MCP: неверная ширина строки")
+        yield dict(zip(names, raw))
+
+
+def table(data, step, scope):
     required = {*DIMS, *FIELDS[step]}
     if step in ("Q6b", "items"):
         required.add(MACRO)
@@ -165,12 +174,7 @@ def table(data, step, scope):
         required.add(DAY)
         if step == "items":
             required.add(ITEM)
-    check(isinstance(data.get("columns"), list), "MCP: нет заголовков")
-    names = [column_name(c) for c in data["columns"]]
-    check(len(names) == len(required) and set(names) == required, "MCP: неверная схема столбцов")
-    for raw in rows:
-        check(isinstance(raw, list) and len(raw) == len(names), "MCP: неверная ширина строки")
-        row = dict(zip(names, raw))
+    for row in table_rows(data, required, LIMITS[step]):
         check(tuple(row[k] for k in DIMS) == scope, "Изменился канал, площадка, схема или кабинет")
         yield row
 
@@ -210,12 +214,17 @@ def reconcile(values, control):
         equal(actual, expected, field)
 
 
-def day_row(row, days):
+def calendar_day(row, days):
     value = row[DAY]
     check(isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\d(?:[T ]00:00:00(?:\.0+)?)?", value),
           "Ожидалась календарная дата без сдвига часового пояса")
     day = datetime.fromisoformat(value).date()
     check(day in days, "Дата вне заданных недель")
+    return day
+
+
+def day_row(row, days):
+    day = calendar_day(row, days)
     count = row["FactRows"]
     check(type(count) is int and count > 0, "Нет подтверждения учтённых операций")
     check(type(row["CompleteRows"]) is int and row["CompleteRows"] == count,
@@ -668,6 +677,8 @@ def exchange(step, query, limit):
             payload = payload["result"]
             if isinstance(payload, str):
                 payload = json.loads(payload)
+        if isinstance(payload, dict) and payload.get("truncated") is True:
+            raise Block("MCP: ответ усечён")
         tables.append(payload)
     check(all(isinstance(t, dict) and t.get("truncated") is False
               and type(t.get("row_count")) is int and t == tables[0] for t in tables[1:]),

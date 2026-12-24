@@ -66,6 +66,12 @@ def coverage(rows, expected, target=TARGET):
     if any(abs(x-y) > .010001 for x, y in zip(total(rows, "gp"), expected, strict=True)):
         raise ValueError("Детализация не сходится с итогом обеих недель")
     raw = {r["key"]: raw_change(r["gp"]) for r in rows}
+    return loss_coverage(raw, target)
+
+
+def loss_coverage(raw, target=TARGET, *, include_subcent=False):
+    """Rank reconciled Decimal changes. Offer positions require a visible loss
+    in cents; market profiles can also identify smaller losses by their sign."""
     moves = sorted((round(d, 2), key) for key, d in raw.items())
     losses = -sum(d for d, _ in moves if d < 0)
     gains = sum(d for d, _ in moves if d > 0)
@@ -74,8 +80,10 @@ def coverage(rows, expected, target=TARGET):
     selected, covered, raw_covered = [], 0, 0
     for d, key in moves:
         # Rank in cents, but do not stop at an apparent 80% caused by rounding.
-        if d >= 0 or (covered >= threshold*losses and raw_covered >= threshold*raw_losses):
+        if covered >= threshold*losses and raw_covered >= threshold*raw_losses:
             break
+        if raw[key] >= 0 or (d == 0 and not include_subcent):
+            continue
         selected.append(dict(key=key, delta=float(d)))
         covered -= d
         raw_covered -= raw[key]

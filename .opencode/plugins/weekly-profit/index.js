@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin"
 import { resolve } from "node:path"
-import { weeklyProfit } from "./bridge.js"
+import { weeklyMarket, weeklyProfit } from "./bridge.js"
 
 export default Plugin.define({
   id: "weekly-profit",
@@ -10,6 +10,35 @@ export default Plugin.define({
 
     await ctx.tool.transform(editor => {
       const source = editor.get("ssas_execute_query")
+      const execute = run => async (input, context) => {
+        const authorize = (action, resources = ["*"]) => ctx.permission.assert({
+          sessionID: context.sessionID, agent: context.agent,
+          source: { type: "tool", messageID: context.messageID, id: context.id },
+          action, resources,
+        })
+        const result = await run(root, input, context, source, authorize)
+        return { content: JSON.stringify(result) }
+      }
+      editor.add({
+        name: "weekly_market",
+        description: "Build: начни недельный обзор одной пары канал × маркетплейс здесь. Все кабинеты и допустимые схемы вместе. end_date — последний день второй недели. Семь показателей площадки и все МАКРО по обороту и ВП факт API в одном запросе SSAS. Сам выбери направления проверки. PRELIMINARY — сверка, при BLOCKED остановись. Не снимай заданные фильтры ради вызова.",
+        options: { codemode: false },
+        input: {
+          type: "object",
+          required: ["channel", "market", "end_date"],
+          additionalProperties: { not: {} },
+          properties: {
+            channel: { type: "string", enum: ["CL", "ЕКОМ"] },
+            market: { type: "string", enum: ["OZON", "WB", "YD"] },
+            end_date: { type: "string", pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+            output_mode: {
+              type: "string", enum: ["percent_only", "full"],
+              description: "По умолчанию percent_only без денежных сумм. full — с суммами.",
+            },
+          },
+        },
+        execute: execute(weeklyMarket),
+      })
       editor.add({
         name: "weekly_profit",
         description: "Build: сверка ВП одного кабинета CL / YD / DBS через SSAS и P1. end_date — конец второй из двух соседних недель. Для приёмки без сумм обязательно output_mode=percent_only. inspect_macros и inspect_items раскрывают профили внутри полного расчёта. PRELIMINARY — предварительная сверка завершена, профили показаны постранично (item_profiles.page_note). Сам оцени достаточность фактов и обоснуй приоритеты. При BLOCKED остановись.",
@@ -45,15 +74,7 @@ export default Plugin.define({
             },
           },
         },
-        async execute(input, context) {
-          const authorize = (action, resources = ["*"]) => ctx.permission.assert({
-            sessionID: context.sessionID, agent: context.agent,
-            source: { type: "tool", messageID: context.messageID, id: context.id },
-            action, resources,
-          })
-          const result = await weeklyProfit(root, input, context, source, authorize)
-          return { content: JSON.stringify(result) }
-        },
+        execute: execute(weeklyProfit),
       })
     })
   },

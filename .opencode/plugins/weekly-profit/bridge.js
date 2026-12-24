@@ -3,25 +3,36 @@ import { readdir, realpath } from "node:fs/promises"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
 
-const command = ["python3", "-B", "-E", "-s", "-S", "-X", "utf8", "-m", "analytics.weekly"]
-const stages = ["Q6a", "Q6b", "days", "items"]
+const python = ["python3", "-B", "-E", "-s", "-S", "-X", "utf8", "-m"]
 const sourceName = "ssas_execute_query"
-const files = ["knowledge/cards", "knowledge/INDEX.md", "knowledge/__init__.py",
+const commonFiles = ["knowledge/cards", "knowledge/INDEX.md", "knowledge/__init__.py",
   "analytics/__init__.py", "analytics/scope.py", "analytics/p1.py", "analytics/weekly.py", "analytics/weekly_dax.py",
   "analytics/weekly_output.py"]
 const summaryKeys = ["status", "scope", "periods", "totals", "flags", "checked_facts", "macro",
   "offers", "details", "rules", "row_counts", "numeric_formats", "gp_checks", "version_checked", "limits",
   "output_mode", "checked_facts_count", "item_profiles"]
+const cabinet = {
+  tool: "weekly_profit", command: [...python, "analytics.weekly"], files: commonFiles,
+  stages: ["Q6a", "Q6b", "days", "items"], steps: ["P1"], defaultMode: "full",
+}
+const market = {
+  tool: "weekly_market", command: [...python, "analytics.weekly_market"],
+  files: [...commonFiles, "analytics/market_dax.py", "analytics/weekly_market.py"],
+  stages: ["market"], steps: ["reconcile", "coverage"], defaultMode: "percent_only",
+}
+const marketKeys = ["status", "output_mode", "scope", "periods", "totals", "macro", "rules", "limits",
+  "row_counts", "version_checked", "checks"]
 const amounts = new Set(["checked_facts", "gp", "cost", "revenue", "delta_gp", "current_gp", "unit_gp",
   "unit_revenue", "delta_unit_gp", "delta_unit_revenue", "declines", "offsets", "covered", "remaining",
-  "macro_declines", "macro_offsets"])
+  "macro_declines", "macro_offsets", "created_revenue", "average_price", "delta_created_revenue",
+  "delta_average_price", "delta_revenue"])
 
 function hasAmounts(value) {
   return value !== null && typeof value === "object" &&
     Object.entries(value).some(([key, child]) => amounts.has(key) || hasAmounts(child))
 }
 
-async function cardPaths(root) {
+async function cardPaths(root, files) {
   for (const name of files) {
     const path = join(root, name)
     if (await realpath(path) !== path) throw Error()
@@ -51,10 +62,19 @@ function payload(reply) {
 
 // Use the registered executor captured in this OpenCode tool snapshot. No URL,
 // credentials, DAX or executable can be supplied as arguments by the model.
-export async function weeklyProfit(root, input, context, source, authorize) {
-  if (context.agent !== "build" || typeof authorize !== "function") throw Error("weekly_profit: только Build")
+export function weeklyProfit(...args) {
+  return run(cabinet, ...args)
+}
+
+export function weeklyMarket(...args) {
+  return run(market, ...args)
+}
+
+async function run(spec, root, input, context, source, authorize) {
+  const { tool, command, files, stages } = spec
+  if (context.agent !== "build" || typeof authorize !== "function") throw Error(`${tool}: только Build`)
   const audit = []
-  const mode = input.output_mode === "percent_only" ? "percent_only" : "full"
+  const mode = ["percent_only", "full"].includes(input?.output_mode) ? input.output_mode : spec.defaultMode
   const blocked = (step, reason) => ({ status: "BLOCKED", output_mode: mode, step, reason, source: sourceName, audit })
   const timeout = new AbortController()
   const timer = setTimeout(() => timeout.abort(), 180000)
@@ -71,11 +91,11 @@ export async function weeklyProfit(root, input, context, source, authorize) {
     return value
   }
   try {
-    await wait(() => authorize("weekly_profit"))
+    await wait(() => authorize(tool))
     if (source?.id !== sourceName || source.options?.namespace !== "ssas" || source.options.codemode !== false ||
         typeof source.execute !== "function") return blocked("source", "Нужен прямой ssas_execute_query в этой сессии.")
     await wait(() => authorize("read", files))
-    const cards = await cardPaths(root).catch(() => null)
+    const cards = await cardPaths(root, files).catch(() => null)
     if (!cards) return blocked("knowledge", "Проверьте файлы проекта и карточки. Символические ссылки запрещены.")
     await wait(() => authorize("read", cards))
     await wait(() => authorize("shell", [command.join(" ")]))
@@ -106,16 +126,31 @@ export async function weeklyProfit(root, input, context, source, authorize) {
         if (msg.result.status === "BLOCKED") {
           const { step, reason, row_counts, numeric_formats, gp_checks } = msg.result
           if (mode === "percent_only") {
-            if (![...stages, "P1", "output", "input", "knowledge"].includes(step)) break
+            if (![...stages, ...spec.steps, "output", "input", "knowledge"].includes(step)) break
             // Do not forward arbitrary numerical diagnostics from a stale or damaged worker.
             const safe = typeof reason === "string" && /^[\p{L} ,.:()−-]+$/u.test(reason)
               ? reason : "Проверка не пройдена. См. этап, типы полей и результаты сверки."
+            if (spec === market) return { ...blocked(step, safe), row_counts }
             return { ...blocked(step, safe), row_counts, numeric_formats, gp_checks }
           }
           return { ...blocked(step, reason), row_counts, numeric_formats, gp_checks }
         }
+        if (msg.result.status !== "PRELIMINARY" || audit.length !== stages.length) break
+        if (spec === market) {
+          const { macro, checks } = msg.result
+          if (Object.keys(msg.result).some(key => !marketKeys.includes(key)) || checks?.days !== 14 ||
+              checks.direct_measures !== true || checks.ratios !== true || checks.macro_totals !== true ||
+              !Array.isArray(macro?.profiles) || !macro.count || macro.count !== macro.profiles.length) break
+          const fields = macro.profile_fields
+          if (fields !== undefined) {
+            if (!Array.isArray(fields) || !fields.includes("key") ||
+                (mode === "percent_only" && fields.some(k => amounts.has(k))) ||
+                macro.profiles.some(p => !Array.isArray(p) || p.length !== fields.length)) break
+          } else if (macro.profiles.some(p => !p || Array.isArray(p) || !Object.hasOwn(p, "key"))) break
+          return { ...msg.result, source: sourceName, audit }
+        }
         const checked = mode === "percent_only" ? msg.result.checked_facts_count : msg.result.checked_facts?.length
-        if (msg.result.status !== "PRELIMINARY" || audit.length !== stages.length || !msg.result.item_profiles ||
+        if (!msg.result.item_profiles ||
             !Number.isInteger(checked) || checked < 1 || Object.keys(msg.result).some(key => !summaryKeys.includes(key))) break
         return { ...msg.result, source: sourceName, audit }
       }

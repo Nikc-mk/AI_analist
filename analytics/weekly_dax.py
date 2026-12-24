@@ -37,14 +37,16 @@ def parameters(request):
         if (not isinstance(values, list) or len(values) > limit or not all(map(valid_name, values))
                 or len(set(values)) != len(values)):
             raise ValueError
-    text = request["end_date"]
+    return (*SCOPE.values(), request["cabinet"]), period_days(request["end_date"]), request.get("inspect_macros", [])
+
+
+def period_days(text):
     if not isinstance(text, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
         raise ValueError
     end = date.fromisoformat(text)
     if end < date(1900, 3, 14):
         raise ValueError
-    days = tuple(end - timedelta(days=i) for i in reversed(range(14)))
-    return (*SCOPE.values(), request["cabinet"]), days, request.get("inspect_macros", [])
+    return tuple(end - timedelta(days=i) for i in reversed(range(14)))
 
 
 def queries(scope, days):

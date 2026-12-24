@@ -1,0 +1,88 @@
+import { expect, test } from "bun:test"
+import { execFileSync } from "node:child_process"
+import { resolve } from "node:path"
+import * as bridge from "../.opencode/plugins/weekly-profit/bridge.js"
+
+const root = resolve(import.meta.dir, "..")
+const [request, table] = JSON.parse(execFileSync("python3", ["-B", "-E", "-s", "-S", "-X", "utf8", "-c",
+  "import json; from analytics.test_market import REQUEST,fixture; print(json.dumps([REQUEST, fixture()]))",
+], { cwd: root, encoding: "utf8" }))
+
+function fixture(data = table) {
+  const calls = [], actions = [], updates = []
+  const context = { agent: "build", signal: new AbortController().signal, progress: async event => updates.push(event) }
+  const source = {
+    id: "ssas_execute_query", options: { namespace: "ssas", codemode: false },
+    async execute(input, nested) {
+      calls.push(input)
+      await nested.progress({ status: "PRIVATE_PROGRESS" })
+      return { content: JSON.stringify({ ...data, internal: "PRIVATE_METADATA" }) }
+    },
+  }
+  const authorize = async (action, resources) => actions.push([action, resources])
+  const run = (options = {}, check = authorize) => bridge.weeklyMarket(root, { ...request, ...options }, context, source, check)
+  return { run, context, actions, calls, source, updates }
+}
+
+test("one Build call returns both weeks and all macros without amounts by default", async () => {
+  const { run, calls, actions, updates } = fixture()
+  expect(typeof bridge.weeklyMarket).toBe("function")
+  const result = await run()
+  expect(result.status).toBe("PRELIMINARY")
+  expect(result.output_mode).toBe("percent_only")
+  expect(result.totals).toMatchObject({ revenue_growth_pct: 50, gp_growth_pct: 10, created_revenue_growth_pct: 20,
+    average_price_growth_pct: 0, buyout_change_pp: 20, markup_change_pp: -10, qty: [14, 21] })
+  expect(result.macro.profiles).toHaveLength(4)
+  expect(calls).toHaveLength(1)
+  expect(result.audit).toEqual([{ step: "market", status: "received", max_rows: calls[0].max_rows }])
+  expect(actions.map(([action]) => action)).toEqual(["weekly_market", "read", "read", "shell", "ssas_execute_query"])
+  expect(JSON.stringify({ result, updates })).not.toMatch(/PRIVATE_|private-version|cab-a|EVALUATE|"(gp|revenue|cost|created_revenue|average_price|delta_gp|delta_revenue|declines|offsets|checked_facts|rows)":/)
+})
+
+test("full uses the same statement; private source metadata never enters the summary", async () => {
+  const normal = fixture(), privateRun = fixture()
+  const full = await normal.run({ output_mode: "full" })
+  expect(full.status).toBe("PRELIMINARY")
+  expect(full.totals.average_price).toEqual([50, 50])
+  expect(full.totals.created_revenue).toEqual([875, 1050])
+  expect(JSON.stringify(full)).not.toMatch(/PRIVATE_|private-version|cab-a|EVALUATE/)
+  const relative = await privateRun.run({ output_mode: "percent_only" })
+  expect(relative.status).toBe("PRELIMINARY")
+  expect(privateRun.calls).toEqual(normal.calls)
+  expect(normal.actions[1][1]).toContain("analytics/market_dax.py")
+  expect(normal.actions[1][1]).toContain("analytics/weekly_market.py")
+  expect(normal.actions[3][1]).toEqual(["python3 -B -E -s -S -X utf8 -m analytics.weekly_market"])
+})
+
+test("market forbids widening a request or losing tool permissions", async () => {
+  const { run, calls, context, source } = fixture()
+  context.agent = "analyst"
+  await expect(run()).rejects.toThrow("Build")
+  context.agent = "build"
+  await expect(run({}, async action => {
+    if (action === "ssas_execute_query") throw Error("denied")
+  })).rejects.toThrow("denied")
+  for (const filters of [{ scheme: "DBS" }, { cabinet: "cab-a" }, { inspect_macros: ["A"] }, { query: "x" }]) {
+    expect(await run(filters)).toMatchObject({ status: "BLOCKED", step: "input" })
+  }
+  source.options.codemode = true
+  expect(await run()).toMatchObject({ status: "BLOCKED", step: "source" })
+  expect(calls).toHaveLength(0)
+})
+
+test("market rejects conflicting representations and returns no rows or monetary gaps", async () => {
+  const corrupt = structuredClone(table)
+  corrupt.rows.find(row => row[0] === "total")[corrupt.columns.indexOf("[RawCreated]")] = 9654321
+  const { run } = fixture(corrupt)
+  const blocked = await run()
+  expect(blocked).toMatchObject({ status: "BLOCKED", step: "market", output_mode: "percent_only" })
+  expect(blocked.reason).toContain("Created")
+  expect(JSON.stringify(blocked)).not.toMatch(/PRIVATE_|9654321|cab-a|private-version|"(rows|totals|profiles)":/)
+  const ambiguous = fixture()
+  ambiguous.source.execute = async () => ({ content: JSON.stringify(table), structuredContent: corrupt })
+  expect(await ambiguous.run()).toMatchObject({ status: "BLOCKED", step: "market" })
+  const truncated = fixture()
+  const cut = { ...table, truncated: true }
+  truncated.source.execute = async () => ({ content: JSON.stringify(cut), structuredContent: cut })
+  expect((await truncated.run()).reason).toContain("усечён")
+})

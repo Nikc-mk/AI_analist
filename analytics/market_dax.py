@@ -1,0 +1,75 @@
+"""One read-only SSAS statement for both weeks and all market controls."""
+from .scope import allowed_schemes
+from .weekly_dax import DAY, DIMS, MACRO, MEASURES, SOURCE_COLUMNS, period_days
+
+
+LIMIT = 10000
+SALES = ("Revenue", "GP", "Qty", "Cost")
+MACRO_FIELDS = ("Revenue", "GP", "FactRows", "RawRevenue", "RawGP")
+DAY_FIELDS = (*SALES, "Created", "FactRows", "CompleteRows", "FunnelRows", "CreatedRows")
+TOTAL_FIELDS = (*DAY_FIELDS, *("Raw" + k for k in SALES), "RawCreated", "Buyout", "Markup", "Price")
+FIELDS = {"scope": (), "total": TOTAL_FIELDS, "day": DAY_FIELDS, "macro": MACRO_FIELDS}
+COLUMNS = ("Kind", *DIMS, DAY, MACRO, *TOTAL_FIELDS)
+
+
+def parameters(request):
+    required = {"channel", "market", "end_date"}
+    if not isinstance(request, dict) or not required <= request.keys() <= required | {"output_mode"}:
+        raise ValueError
+    if request.get("output_mode", "percent_only") not in ("percent_only", "full"):
+        raise ValueError
+    channel, market = request["channel"], request["market"]
+    return (channel, market, allowed_schemes(channel, market)), period_days(request["end_date"])
+
+
+def query(scope, days):
+    # Only matrix values and validated dates reach DAX. No cabinet filter: use the
+    # dimension roster even for cabinets with no recorded activity in the window.
+    channel, market, schemes = scope
+    dims = {k: f"'Справочник кабинеты'[{k}]" for k in DIMS}
+    dims.update({DAY: "'Календарь'[Дата]", MACRO: f"'Справочник товар'[{MACRO}]"})
+    variables = []
+    filters = []
+    for name, key, values in zip(("Channel", "Market", "Scheme"), DIMS[:3], ((channel,), (market,), schemes)):
+        names = ", ".join(f'"{v}"' for v in values)
+        var = "__" + name + "Filter"
+        variables.append(f"VAR {var} = TREATAS({{{names}}}, {dims[key]})")
+        filters.append(var)
+
+    def window(i, j):
+        def literal(d):
+            return f"DATE({d.year}, {d.month}, {d.day})"
+        return f"DATESBETWEEN({dims[DAY]}, {literal(days[i])}, {literal(days[j])})"
+
+    counted = '''KEEPFILTERS('Продажи'[order_type] = "Учтенный")'''
+    populated = ", ".join(f"KEEPFILTERS(NOT(ISBLANK('Продажи'[{c}])))" for c in SOURCE_COLUMNS.values())
+    measures = {k: f"[{MEASURES[k]}]" for k in SALES}
+    measures.update({f"Raw{k}": f"CALCULATE(SUM('Продажи'[{col}]), {counted})"
+                     for k, col in SOURCE_COLUMNS.items()})
+    measures.update(Created="[Оборот созданный API, руб]", RawCreated="SUM('Воронка общая МП'[order_amount])",
+                    Buyout="[Выкупаемость факт API, %]", Markup="[Наценка API, %]", Price="[Средняя цена]",
+                    FactRows=f"CALCULATE(COUNTROWS('Продажи'), {counted})",
+                    CompleteRows=f"CALCULATE(COUNTROWS('Продажи'), {counted}, {populated})",
+                    FunnelRows="COUNTROWS('Воронка общая МП')", CreatedRows="COUNT('Воронка общая МП'[order_amount])")
+
+    def call(name, *args):
+        return name + "(\n    " + ",\n    ".join(args) + "\n)"
+
+    def project(kind, fields):
+        # UNION matches by position. Keep a single ordered schema, with BLANK
+        # placeholders outside SUMMARIZECOLUMNS so they cannot create empty groups.
+        return [f'"{k}", ' + (f'"{kind}"' if k == "Kind" else fields.get(k, "BLANK()")) for k in COLUMNS]
+
+    identity = {k: f"SELECTEDVALUE({dims[k]})" for k in DIMS[:2]}
+    row = call("ROW", *project("total", {**identity, DAY: f"MAX({dims[DAY]})", **measures}))
+    branches = [call("CALCULATETABLE", row, *filters, window(i, i + 6)) for i in (0, 7)]
+    for kind, keys in (("scope", DIMS), ("day", (*DIMS, DAY)), ("macro", (*DIMS[:2], DAY, MACRO))):
+        group = {k: dims[k] for k in keys}
+        values = {k: f"[__{k}]" for k in FIELDS[kind]}
+        expressions = [f'"__{k}", {measures[k]}' for k in values]
+        dates = [] if kind == "scope" else [window(0, 13)]
+        name = "__" + kind + "Rows"
+        # No SUMMARIZECOLUMNS inside CALCULATETABLE: compatible with older 1600 engines.
+        variables.append(f"VAR {name} = " + call("SUMMARIZECOLUMNS", *group.values(), *filters, *dates, *expressions))
+        branches.append(call("SELECTCOLUMNS", name, *project(kind, group | values)))
+    return "EVALUATE\n" + "\n".join(variables) + "\nRETURN\n" + call("UNION", *branches)
