@@ -201,6 +201,37 @@ class Pilot(unittest.TestCase):
                                     row[i] *= scale
                 self.assertEqual(self.run_case(data, request), reference)
 
+    def test_smaller_page_still_reports_the_completed_cabinet_check(self):
+        request = REQUEST | dict(output_mode="percent_only")
+        baseline = self.run_case(negative_fixture(), request)
+        size = len(json.dumps(baseline, ensure_ascii=False, separators=(",", ":")).encode())
+        # Only the last profile no longer fits. The ledger, P1 and A01 are unchanged.
+        with patch("analytics.weekly_output.MAX_BYTES", size - 1):
+            page = self.run_case(negative_fixture(), request)
+        self.assertEqual(self.calls, ["Q6a", "Q6b", "days", "items"])
+        self.assertEqual(page["status"], "PRELIMINARY")
+        for field in ("totals", "offers", "macro", "checked_facts_count"):
+            self.assertEqual(page[field], baseline[field])
+        block = page["item_profiles"]
+        self.assertEqual((block["shown"], block["count"], block["next_offset"]), (3, 4, 3))
+        self.assertEqual(block["a01"]["count"], 2)
+        self.assertIn("Предварительная сверка завершена", block["page_note"])
+        self.assertIn("3 из 4", block["page_note"])
+        self.assertNotIn("reason", page)
+
+    def test_only_confirmed_size_failure_reports_an_output_limit(self):
+        request = REQUEST | dict(output_mode="percent_only")
+        with patch("analytics.weekly_output.MAX_BYTES", 1):
+            oversized = self.run_case(fixture(), request)
+        with patch.object(weekly, "present", side_effect=ValueError("PRIVATE")):
+            invalid = self.run_case(fixture(), request)
+        for result in (oversized, invalid):
+            self.assertEqual((result["status"], result["step"]), ("BLOCKED", "output"))
+            self.assertNotIn("item_profiles", result)
+            self.assertNotIn("PRIVATE", str(result))
+        self.assertIn("лимит", oversized["reason"])
+        self.assertNotIn("лимит", invalid["reason"])
+
     def test_negative_current_gp_can_improve_and_a01_counts_include_omitted_profiles(self):
         scope, days, _ = parameters(REQUEST)
         pairs = {f"K{i:02}": ((20, 1, -3, 1), (20, 1, -1, 1)) for i in range(50)}
@@ -389,6 +420,10 @@ class Pilot(unittest.TestCase):
         baseline = run([])
         self.assertEqual(result["totals"], baseline["totals"])
         self.assertEqual(result["offers"], baseline["offers"])
+        # Without extra disclosures only the 12 selected declines and two gains have profiles.
+        note = present(baseline, "full")["item_profiles"]["page_note"]
+        self.assertIn("Проверено товаров: 17", note)
+        self.assertIn("14 из 14", note)
         macro = result["macro"]
         profiles = {p["key"]:p for p in macro["profiles"]}
         self.assertTrue({"M00", "grow", "drag", *wanted} <= profiles.keys())

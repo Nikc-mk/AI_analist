@@ -133,13 +133,17 @@ export async function weeklyProfit(root, input, context, source, authorize) {
         const nested = { ...context, signal, progress: async () => {} }
         const reply = await wait(() => source.execute({ query, max_rows }, nested))
         const data = JSON.stringify(payload(reply))
-        if (!data || Buffer.byteLength(data) > 16 * 1024 * 1024) throw Error()
+        if (!data) throw Error()
+        if (Buffer.byteLength(data) > 16 * 1024 * 1024) {
+          entry.status = "error"
+          return blocked(step, "Размер ответа SSAS превышает лимит передачи данных.")
+        }
         child.stdin.write(data + "\n")
         entry.status = "received"
       } catch (error) {
         if (signal.aborted) throw error
         entry.status = "error"
-        return blocked(step, "Ошибка ssas_execute_query или формата ответа. Проверьте MCP и лимиты.")
+        return blocked(step, "Ошибка ssas_execute_query или формата ответа. Проверьте MCP.")
       }
     }
     signal.throwIfAborted()

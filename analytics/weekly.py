@@ -13,7 +13,7 @@ from . import p1
 from .scope import DataVersionError, check_version, valid_name
 from .weekly_dax import (DAY, DIMS, ITEM, LIMITS, MACRO, MEASURES, MONEY_TOLERANCE, SOURCE_COLUMNS,
                          parameters, queries)
-from .weekly_output import present
+from .weekly_output import SummaryTooLarge, present
 
 
 class Block(Exception):
@@ -639,12 +639,14 @@ def investigate(request, fetch):
         return present(result, mode, offset)
     except Discrepancy as exc:
         reason = exc.safe_reason if mode == "percent_only" else str(exc)
+    except SummaryTooLarge:
+        reason = "Размер сводки превышает лимит инструмента."
     except (Block, DataVersionError) as exc:
         reason = str(exc)
     except (ValueError, KeyError, TypeError, OSError, ArithmeticError):
         reason = {"input": "Проверьте CL / YD / DBS, кабинет, дату YYYY-MM-DD, коды, смещение и режим вывода.",
                   "knowledge": "Проверьте карточки и указатель.",
-                  "output": "Не удалось сформировать сводку в пределах лимита ответа.",
+                  "output": "Не удалось сформировать сводку.",
                   "P1": "Не сошлись суммы, состав или покрытие P1."}.get(step, "Проверьте формат ответа MCP.")
     return dict(status="BLOCKED", output_mode=mode, step=step, reason=reason, row_counts=counts,
                 numeric_formats=formats, gp_checks=gp_checks)

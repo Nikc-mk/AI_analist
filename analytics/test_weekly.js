@@ -69,6 +69,15 @@ test("percent_only returns facts without amounts and preserves the four SSAS inp
   expect(actions.find(([action]) => action === "read")[1]).toContain("analytics/weekly_output.py")
 })
 
+test("last page still reports a completed check with profiles outside this page", async () => {
+  const { run, calls } = fixture({ output_mode: "percent_only", item_offset: 3 })
+  const result = await run()
+  expect(result.status).toBe("PRELIMINARY")
+  expect(result.item_profiles).toMatchObject({ shown: 1, remaining_count: 3, next_offset: null })
+  expect(result.item_profiles.page_note).toContain("1 из 4")
+  expect(calls).toHaveLength(4)
+})
+
 test("percent_only suppresses discrepancy values on a blocked reconciliation", async () => {
   const { run, source } = fixture({ output_mode: "percent_only" })
   const original = source.execute
@@ -150,9 +159,20 @@ test("transport errors and ambiguous responses do not leak query or server messa
     }
     const result = await run()
     expect(result.status).toBe("BLOCKED")
+    expect(result.reason).not.toContain("лимит")
     expect(result.step).toBe("Q6a")
     expect(JSON.stringify(result)).not.toContain("PRIVATE_")
   }
+})
+
+test("an oversized SSAS reply explicitly names the transport limit and stops", async () => {
+  const { run, source } = fixture({ output_mode: "percent_only" })
+  source.execute = async () => ({ content: "x".repeat(16 * 1024 * 1024) })
+  const result = await run()
+  expect(result.status).toBe("BLOCKED")
+  expect(result.reason).toContain("лимит передачи")
+  expect(result.audit).toEqual([{ step: "Q6a", max_rows: 2, status: "error" }])
+  expect(result.item_profiles).toBeUndefined()
 })
 
 test("session cancellation stops Python even when a pending MCP call never returns", async () => {

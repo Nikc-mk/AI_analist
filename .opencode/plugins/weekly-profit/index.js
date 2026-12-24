@@ -12,7 +12,7 @@ export default Plugin.define({
       const source = editor.get("ssas_execute_query")
       editor.add({
         name: "weekly_profit",
-        description: "Build: предварительная сверка ВП одного кабинета CL / YD / DBS через SSAS и P1. end_date — конец второй из двух соседних недель. Для приёмки без сумм обязательно output_mode=percent_only. inspect_macros и inspect_items раскрывают профили внутри полного расчёта. По item_profiles сам выбери и обоснуй приоритеты проверки. При BLOCKED остановись.",
+        description: "Build: сверка ВП одного кабинета CL / YD / DBS через SSAS и P1. end_date — конец второй из двух соседних недель. Для приёмки без сумм обязательно output_mode=percent_only. inspect_macros и inspect_items раскрывают профили внутри полного расчёта. PRELIMINARY — предварительная сверка завершена, профили показаны постранично (item_profiles.page_note). Сам оцени достаточность фактов и обоснуй приоритеты. При BLOCKED остановись.",
         options: { codemode: false },
         input: {
           type: "object",

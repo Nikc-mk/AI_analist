@@ -8,6 +8,11 @@ import json
 MAX_BYTES = 48 * 1024
 MAX_ITEMS = 32
 
+
+class SummaryTooLarge(ValueError):
+    """Even the smallest supported page cannot fit the tool's byte budget."""
+
+
 # These fields are produced by schema checks, the local rule catalog and fixed messages.
 METADATA = ("status", "scope", "periods", "flags", "rules", "row_counts", "numeric_formats",
             "gp_checks", "version_checked", "limits")
@@ -74,6 +79,8 @@ def present(result, mode, offset=0):
         negative = sum(p["a01"] for p in shown)
         preview = 0 if compact else 8
         result["item_profiles"] = dict(
+            page_note=(f"Предварительная сверка завершена. Проверено товаров: {result['offers']['count']}. "
+                       f"Профилей на странице: {len(shown)} из {items['count']}."),
             count=items["count"], shown=len(shown), remaining_count=len(ordered)-len(shown), missing=items["missing"],
             offset=offset, next_offset=end if following else None, compact_leaders=compact,
             next_keys=[p["key"] for p in following[:preview]],
@@ -98,4 +105,4 @@ def present(result, mode, offset=0):
         elif len(shown) > 1:
             shown.pop()
         else:
-            raise ValueError
+            raise SummaryTooLarge
