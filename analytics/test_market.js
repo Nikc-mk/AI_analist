@@ -101,3 +101,23 @@ test("first invalid calendar key identifies the failing part without exposing th
   expect(result.reason).toMatch(/DayKey.*total/)
   expect(JSON.stringify(result)).not.toMatch(/2026|03:00|PRIVATE_|cab-a|private-version|"(rows|totals|profiles)":/)
 })
+
+test("a missing weekly funnel counter returns only safe checks from the same SSAS response", async () => {
+  const data = structuredClone(table)
+  data.rows.sort((a, b) => Number(b[0] === "total") - Number(a[0] === "total"))
+  data.rows[0][data.columns.indexOf("[FunnelRows]")] = null
+  data.rows[0][data.columns.indexOf("[Created]")] = 9654321
+  const { run, calls } = fixture(data)
+  const result = await run({ output_mode: "percent_only" })
+  expect(calls).toHaveLength(1)
+  expect(result).toMatchObject({
+    status: "BLOCKED", step: "market", output_mode: "percent_only",
+    audit: [{ step: "market", status: "received", max_rows: 10000 }],
+    funnel_checks: {
+      base: { empty: false, funnel_rows: null, created_present: true, funnel_days: 7, sales_days: 7 },
+      current: { empty: false, funnel_rows: 7, created_rows: 7, funnel_sources: 1 },
+    },
+  })
+  expect(result.reason).toContain("FunnelRows")
+  expect(JSON.stringify(result)).not.toMatch(/9654321|PRIVATE_|cab-a|private-version|"(rows|totals|profiles|Created|RawCreated)":/)
+})

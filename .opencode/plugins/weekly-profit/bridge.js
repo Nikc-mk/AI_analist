@@ -32,6 +32,18 @@ function hasAmounts(value) {
     Object.entries(value).some(([key, child]) => amounts.has(key) || hasAmounts(child))
 }
 
+function validFunnelChecks(checks) {
+  const count = n => Number.isSafeInteger(n) && n >= 0
+  const flags = ["created_present", "raw_created_present", "buyout_present", "sales_rows_complete"]
+  const counters = ["funnel_rows", "created_rows"]
+  const days = ["sales_days", "funnel_days", "created_days"]
+  const size = flags.length + counters.length + days.length + 2
+  return checks && Object.keys(checks).length === 2 && [checks.base, checks.current].every(w =>
+    w && Object.keys(w).length === size && (w.empty === null || typeof w.empty === "boolean") &&
+    flags.every(k => typeof w[k] === "boolean") && counters.every(k => w[k] === null || count(w[k])) &&
+    days.every(k => count(w[k]) && w[k] <= 7) && count(w.funnel_sources) && w.funnel_sources <= 10000)
+}
+
 async function cardPaths(root, files) {
   for (const name of files) {
     const path = join(root, name)
@@ -130,7 +142,15 @@ async function run(spec, root, input, context, source, authorize) {
             // Do not forward arbitrary numerical diagnostics from a stale or damaged worker.
             const safe = typeof reason === "string" && /^[\p{L} ,.:()−-]+$/u.test(reason)
               ? reason : "Проверка не пройдена. См. этап, типы полей и результаты сверки."
-            if (spec === market) return { ...blocked(step, safe), row_counts }
+            if (spec === market) {
+              const result = { ...blocked(step, safe), row_counts }
+              const checks = msg.result.funnel_checks
+              if (checks !== undefined) {
+                if (!["market", "reconcile"].includes(step) || !validFunnelChecks(checks)) break
+                result.funnel_checks = checks
+              }
+              return result
+            }
             return { ...blocked(step, safe), row_counts, numeric_formats, gp_checks }
           }
           return { ...blocked(step, reason), row_counts, numeric_formats, gp_checks }

@@ -7,7 +7,7 @@ LIMIT = 10000
 SALES = ("Revenue", "GP", "Qty", "Cost")
 MACRO_FIELDS = ("Revenue", "GP", "FactRows", "RawRevenue", "RawGP")
 DAY_FIELDS = (*SALES, "Created", "FactRows", "CompleteRows", "FunnelRows", "CreatedRows")
-TOTAL_FIELDS = (*DAY_FIELDS, *("Raw" + k for k in SALES), "RawCreated", "Buyout", "Markup", "Price")
+TOTAL_FIELDS = (*DAY_FIELDS, *("Raw" + k for k in SALES), "RawCreated", "Buyout", "Markup", "Price", "FunnelEmpty")
 FIELDS = {"scope": (), "total": TOTAL_FIELDS, "day": DAY_FIELDS, "macro": MACRO_FIELDS}
 DAY_KEY = "DayKey"
 COLUMNS = ("Kind", *DIMS, DAY_KEY, MACRO, *TOTAL_FIELDS)
@@ -51,7 +51,9 @@ def query(scope, days):
                     Buyout="[Выкупаемость факт API, %]", Markup="[Наценка API, %]", Price="[Средняя цена]",
                     FactRows=f"CALCULATE(COUNTROWS('Продажи'), {counted})",
                     CompleteRows=f"CALCULATE(COUNTROWS('Продажи'), {counted}, {populated})",
-                    FunnelRows="COUNTROWS('Воронка общая МП')", CreatedRows="COUNT('Воронка общая МП'[order_amount])")
+                    FunnelRows="COUNTROWS('Воронка общая МП')", CreatedRows="COUNT('Воронка общая МП'[order_amount])",
+                    # Totals only: a non-blank flag inside SUMMARIZECOLUMNS would create empty groups.
+                    FunnelEmpty="IF(ISEMPTY('Воронка общая МП'), 1, 0)")
 
     def call(name, *args):
         return name + "(\n    " + ",\n    ".join(args) + "\n)"

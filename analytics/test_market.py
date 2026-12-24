@@ -11,7 +11,7 @@ REQUEST = dict(channel="CL", market="YD", end_date="2026-12-20")
 COLUMNS = ("Kind", "Канал", "Маркетплейс", "Схема работы", "Кабинет", "DayKey", "МАКРО код",
            "Revenue", "GP", "Qty", "Cost", "Created", "FactRows", "CompleteRows", "FunnelRows",
            "CreatedRows", "RawRevenue", "RawGP", "RawQty", "RawCost", "RawCreated",
-           "Buyout", "Markup", "Price")
+           "Buyout", "Markup", "Price", "FunnelEmpty")
 
 
 def fixture(end_date=date(2026, 12, 20)):
@@ -31,7 +31,7 @@ def fixture(end_date=date(2026, 12, 20)):
         add("total", end, Revenue=7*rev, GP=7*gp, Qty=7*qty, Cost=7*cost, Created=7*orders,
             RawRevenue=7*rev, RawGP=7*gp, RawQty=7*qty, RawCost=7*cost, RawCreated=7*orders,
             Buyout=rev/orders, Markup=gp/cost, Price=rev/qty,
-            FactRows=21, CompleteRows=21, FunnelRows=7, CreatedRows=7)
+            FactRows=21, CompleteRows=21, FunnelRows=7, CreatedRows=7, FunnelEmpty=0)
         for i in range(7):
             d = end - timedelta(days=i)
             add("day", d, Revenue=rev-20, GP=gp-5, Qty=qty-1, Cost=cost-10, Created=orders,
@@ -227,6 +227,92 @@ class Market(unittest.TestCase):
             data = fixture()
             update(rows(data, kind)[0], **fields)
             self.assert_blocked(data)
+
+    def test_empty_funnel_is_reported_for_the_right_week_without_financial_results(self):
+        data = fixture()
+        data["rows"].sort(key=lambda row: row[0] != "total")
+        update(data["rows"][0], FunnelEmpty=1, FunnelRows=None, CreatedRows=None,
+               Created=None, RawCreated=None, Buyout=None)
+        for r in rows(data, "day", Кабинет="cab-a")[:7]:
+            update(r, FunnelRows=None, CreatedRows=None, Created=None)
+        result = self.run_case(data)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["step"], "market")
+        self.assertIn("ISEMPTY", result["reason"])
+        self.assertEqual(result["row_counts"], dict(scope=4, total=2, day=28, macro=42))
+        checks = result["funnel_checks"]
+        self.assertEqual(checks["base"], dict(empty=True, funnel_rows=None, created_rows=None,
+                         created_present=False, raw_created_present=False, buyout_present=False,
+                         sales_rows_complete=True, sales_days=7, funnel_days=0, created_days=0, funnel_sources=0))
+        self.assertEqual(checks["current"], dict(empty=False, funnel_rows=7, created_rows=7,
+                         created_present=True, raw_created_present=True, buyout_present=True,
+                         sales_rows_complete=True, sales_days=7, funnel_days=7, created_days=7, funnel_sources=1))
+        self.assertEqual(len(self.calls), 1)
+        query = self.calls[0][1]
+        self.assertEqual(query.count("ISEMPTY('Воронка общая МП')"), 2)
+        self.assertNotIn("ISEMPTY", query.split("RETURN\nUNION(")[0])
+        self.assertFalse({"totals", "macro", "rules", "rows"} & result.keys())
+        data["rows"].reverse()
+        self.assertEqual(self.run_case(data, output_mode="full")["funnel_checks"], checks)
+
+    def test_missing_counter_is_distinct_from_empty_funnel_and_incomplete_sales(self):
+        data = fixture()
+        update(rows(data, "total")[1], FunnelRows=None, RawCreated=9654321)
+        result = self.run_case(data)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("FunnelRows", result["reason"])
+        current = result["funnel_checks"]["current"]
+        self.assertFalse(current["empty"])
+        self.assertIsNone(current["funnel_rows"])
+        self.assertEqual(current["created_rows"], 7)
+        self.assertEqual(current["funnel_days"], 7)
+        self.assertTrue(current["raw_created_present"])
+        self.assertNotIn("9654321", json.dumps(result))
+        for field in (None, 1, 2, True, 0.5):
+            bad = fixture()
+            update(rows(bad, "total")[0], FunnelEmpty=field)
+            self.assert_blocked(bad)
+        bad = fixture()
+        update(rows(bad, "total")[0], CompleteRows=20)
+        result = self.run_case(bad)
+        self.assertIn("продаж", result["reason"])
+        self.assertNotIn("funnel_checks", result)
+
+    def test_funnel_diagnostics_distinguish_zero_partial_and_missing_days(self):
+        data = fixture()
+        update(rows(data, "day", Кабинет="cab-a")[0], Created=None, FunnelRows=None, CreatedRows=None)
+        update(rows(data, "day", Кабинет="cab-a")[1], Created=0)
+        update(rows(data, "total")[0], CreatedRows=6)
+        result = self.run_case(data)
+        self.assertEqual(result["status"], "BLOCKED")
+        base = result["funnel_checks"]["base"]
+        self.assertEqual((base["funnel_days"], base["created_days"], base["sales_days"]), (6, 6, 7))
+        self.assertEqual((base["funnel_rows"], base["created_rows"]), (7, 6))
+        update(rows(data, "total")[0], CreatedRows=7)
+        result = self.run_case(data)
+        self.assertEqual(result["step"], "reconcile")
+        self.assertEqual(result["funnel_checks"]["base"]["funnel_days"], 6)
+        update(rows(data, "day")[0], Кабинет="private")
+        self.assertNotIn("funnel_checks", self.run_case(data))
+
+    def test_incomplete_sales_cannot_hide_missing_funnel_in_the_other_week(self):
+        data = fixture()
+        update(rows(data, "total")[0], CompleteRows=20)
+        update(rows(data, "total")[1], FunnelRows=None)
+        first = self.run_case(data)
+        data["rows"].reverse()
+        self.assertEqual(self.run_case(data), first)
+        self.assertEqual(first["status"], "BLOCKED")
+        self.assertFalse(first["funnel_checks"]["base"]["sales_rows_complete"])
+        self.assertIsNone(first["funnel_checks"]["current"]["funnel_rows"])
+
+    def test_funnel_rows_in_another_cabinet_need_not_contain_nonzero_turnover(self):
+        data = fixture()
+        update(rows(data, "day", Кабинет="cab-c")[0], Created=0, FunnelRows=1, CreatedRows=1)
+        update(rows(data, "total")[0], FunnelRows=8, CreatedRows=8)
+        self.assertEqual(self.run_case(data)["status"], "PRELIMINARY")
+        update(rows(data, "total")[1], FunnelRows=None)
+        self.assertEqual(self.run_case(data)["funnel_checks"]["base"]["funnel_sources"], 2)
 
     def test_all_direct_measures_and_denominators_are_checked(self):
         for name in ("RawRevenue", "RawGP", "RawQty", "RawCost", "RawCreated", "Markup", "Buyout", "Price"):

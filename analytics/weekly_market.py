@@ -21,6 +21,10 @@ BRIDGE = ("Revenue", "GP", "FactRows")
 RATIOS = {"Buyout": ("Revenue", "Created"), "Markup": ("GP", "Cost"), "Price": ("Revenue", "Qty")}
 
 
+class FunnelBlock(Block):
+    """Source coverage failed after the response keys and scope were verified."""
+
+
 def match(actual, expected, key, tolerance=MONEY_TOLERANCE):
     if key in (*COUNTS, "Qty"):
         tolerance = 0
@@ -28,20 +32,34 @@ def match(actual, expected, key, tolerance=MONEY_TOLERANCE):
         raise Discrepancy(key, actual - expected)
 
 
+def validate_funnel(row, kind):
+    if kind == "total" and row["FunnelEmpty"] is None:
+        raise FunnelBlock("Нет результата ISEMPTY для воронки в части total")
+    if kind == "total" and row["FunnelEmpty"]:
+        raise FunnelBlock("Воронка общая МП: ISEMPTY сообщает о пустом срезе в части total")
+    funnel = row["FunnelRows"]
+    if funnel is None:
+        if kind != "day" or row["CreatedRows"] is not None or row["Created"] is not None:
+            raise FunnelBlock(f"Воронка общая МП: отсутствует счётчик FunnelRows в части {kind}")
+    elif funnel <= 0 or funnel != row["CreatedRows"] or row["Created"] is None:
+        raise FunnelBlock(f"Воронка общая МП: проверьте FunnelRows, CreatedRows и Created в части {kind}")
+    if kind == "total" and row["RawCreated"] is None:
+        raise FunnelBlock("Воронка общая МП: отсутствует контроль RawCreated в части total")
+
+
 def validate_facts(row, kind):
-    sales, funnel = row["FactRows"], row["FunnelRows"]
+    sales = row["FactRows"]
     if kind == "macro":
         check(sales and sales > 0 and all(row[k] is not None for k in FIELDS[kind]), "Неполный факт МАКРО")
     else:
-        for count, complete, fields, source in ((sales, row["CompleteRows"], SALES, "продаж"),
-                                                (funnel, row["CreatedRows"], ("Created",), "воронки")):
-            if count is None:
-                check(kind == "day" and complete is None and all(row[k] is None for k in fields),
-                      f"Нет подтверждения строк {source} в части {kind}")
-            else:
-                check(count > 0 and count == complete and all(row[k] is not None for k in fields),
-                      f"Неполные строки {source} в части {kind}")
-        check(sales or funnel, "Нет строк источника за день")
+        if sales is None:
+            check(kind == "day" and row["CompleteRows"] is None and all(row[k] is None for k in SALES),
+                  f"Нет подтверждения строк продаж FactRows в части {kind}")
+        else:
+            check(sales > 0 and sales == row["CompleteRows"],
+                  f"Проверьте счётчики продаж FactRows и CompleteRows в части {kind}")
+            check(all(row[k] is not None for k in SALES), f"Неполные меры продаж в части {kind}")
+        check(sales or row["FunnelRows"], "Нет строк источника за день")
     if kind != "day":
         for key in (("Revenue", "GP") if kind == "macro" else (*SALES, "Created")):
             raw = row["Raw" + key]
@@ -95,14 +113,46 @@ def split(data, scope, days, counts):
             if name not in FIELDS[kind]:
                 check(row[name] is None, "Лишнее значение в части " + kind)
             elif row[name] is not None:
-                value, fmt = numeric_cell(row[name], name in COUNTS)
+                integer = name in COUNTS or name == "FunnelEmpty"
+                value, fmt = numeric_cell(row[name], integer)
                 check(value is not None, f"Неверное поле {name} ({fmt})")
-                row[name] = value if name in COUNTS else Decimal(str(value))
+                if integer:
+                    check(value >= 0 and (name != "FunnelEmpty" or value <= 1), f"Неверное поле {name}")
+                row[name] = value if integer else Decimal(str(value))
         groups[kind][key] = row
         counts[kind] += 1
-        if kind != "scope":
-            validate_facts(row, kind)
+
+    # Validate the entire slice before reporting even technical coverage. UNION
+    # does not guarantee that the two weekly totals precede the daily rows.
+    roster = groups["scope"]
+    check(set(groups["total"]) == {days[6], days[13]}, "Нужны два итога с верными датами")
+    check({s for s, _ in roster} == set(schemes), "Не подтверждены все схемы площадки")
+    if (channel, market) == ("CL", "YD"):
+        check(len({c for _, c in roster}) == 4, "Для CL YD не подтверждены четыре кабинета")
+    check(all((s, c) in roster for _, s, c in groups["day"]), "Кабинет вне справочника среза")
     return groups
+
+
+def funnel_checks(groups, days):
+    """Technical observations only. Never copy a measure, cabinet or source row."""
+    result = {}
+    for label, start in (("base", 0), ("current", 7)):
+        week = days[start:start+7]
+        total = groups["total"][week[-1]]
+        daily = [(d, s, c, r) for (d, s, c), r in groups["day"].items() if d in week]
+        empty = total["FunnelEmpty"]
+        result[label] = dict(
+            empty=None if empty is None else bool(empty),
+            funnel_rows=total["FunnelRows"], created_rows=total["CreatedRows"],
+            created_present=total["Created"] is not None, raw_created_present=total["RawCreated"] is not None,
+            buyout_present=total["Buyout"] is not None,
+            sales_rows_complete=bool(total["FactRows"]) and total["FactRows"] == total["CompleteRows"],
+            sales_days=len({d for d, _, _, r in daily if r["FactRows"]}),
+            funnel_days=len({d for d, _, _, r in daily if r["FunnelRows"]}),
+            created_days=len({d for d, _, _, r in daily if r["Created"] is not None}),
+            funnel_sources=len({(s, c) for _, s, c, r in daily if r["FunnelRows"]}),
+        )
+    return result
 
 
 def aggregate(rows, fields):
@@ -117,17 +167,12 @@ def reconcile(rows, control, fields):
 def controls(groups, scope, days):
     channel, market, schemes = scope
     roster, totals = groups["scope"], groups["total"]
-    check(set(totals) == {days[6], days[13]}, "Нужны два итога с верными датами")
-    check({s for s, _ in roster} == set(schemes), "Не подтверждены все схемы площадки")
     cabinets = {c for _, c in roster}
-    if (channel, market) == ("CL", "YD"):
-        check(len(cabinets) == 4, "Для CL YD не подтверждены четыре кабинета")
 
     daily, by_day, by_code = defaultdict(list), defaultdict(list), defaultdict(lambda: [[], []])
     sales = {s: [set(), set()] for s in schemes}
     created_sources = set()
     for (day, scheme, cabinet), row in groups["day"].items():
-        check((scheme, cabinet) in roster, "Кабинет вне справочника среза")
         daily[day].append(row)
         if row["FactRows"]:
             sales[scheme][int(day >= days[7])].add(cabinet)
@@ -142,7 +187,9 @@ def controls(groups, scope, days):
     check(daily.keys() == by_day.keys() == set(days), "Нужны все дни продаж и МАКРО")
     for day in days:
         control = aggregate(daily[day], ADDITIVE)
-        check(control["FactRows"] and control["FunnelRows"], "Не все дни продаж и воронки подтверждены")
+        check(control["FactRows"], "Не все дни продаж подтверждены")
+        if not control["FunnelRows"]:
+            raise FunnelBlock("Воронка общая МП: не все дни подтверждены по FunnelRows")
         reconcile(by_day[day], control, BRIDGE)
 
     pair = [totals[days[6]], totals[days[13]]]
@@ -257,6 +304,8 @@ def investigate(request, fetch):
     full = isinstance(request, dict) and request.get("output_mode") == "full"
     mode = "full" if full else "percent_only"
     counts = dict.fromkeys(FIELDS, 0)
+    groups = None
+    diagnostics = {}
     try:
         scope, days = parameters(request)
         step = "knowledge"
@@ -277,6 +326,14 @@ def investigate(request, fetch):
         check(isinstance(data, dict), "MCP: неверный формат ответа")
         check_version(set(), data.get("data_version"))
         groups = split(data, scope, days, counts)
+        # Do not let a sales error in the first returned row hide a missing
+        # funnel in the other week. The two sources have independent controls.
+        for kind in ("total", "day"):
+            for key in sorted(groups[kind]):
+                validate_funnel(groups[kind][key], kind)
+        for kind in ("total", "day", "macro"):
+            for row in groups[kind].values():
+                validate_facts(row, kind)
         step = "reconcile"
         pair, macros, info = controls(groups, scope, days)
         step = "coverage"
@@ -296,6 +353,10 @@ def investigate(request, fetch):
         if "CL-YD-001" in rules:
             result["limits"].append("CL / YD: созданный оборот централизован. Выкупаемость только для всей пары.")
         return bounded(result)
+    except FunnelBlock as exc:
+        reason = str(exc)
+        if groups is not None:
+            diagnostics["funnel_checks"] = funnel_checks(groups, days)
     except Discrepancy as exc:
         reason = exc.safe_reason
     except (Block, DataVersionError) as exc:
@@ -306,7 +367,7 @@ def investigate(request, fetch):
                   "coverage": "Не сошлась сверка покрытия МАКРО."}.get(step, "Не удалось сверить обзор.")
     if not reason or not all(c.isalpha() or c in " ,.:()−-" for c in reason):
         reason = "Проверка не пройдена. См. этап сверки."
-    return dict(status="BLOCKED", output_mode=mode, step=step, reason=reason, row_counts=counts)
+    return dict(status="BLOCKED", output_mode=mode, step=step, reason=reason, row_counts=counts, **diagnostics)
 
 
 if __name__ == "__main__":
