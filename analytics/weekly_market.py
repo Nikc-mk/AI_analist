@@ -8,7 +8,7 @@ import sys
 import knowledge
 from . import p1
 from .market_dax import COLUMNS, DAY_KEY, FIELDS, KEY_FLAGS, LIMIT, SALES, TOTAL_FIELDS, parameters, query
-from .scope import DataVersionError, check_version, is_b2b, valid_name
+from .scope import DataVersionError, blank_cabinet, check_version, is_b2b, valid_name
 from .weekly import (Block, Discrepancy, check, exchange,
                      macro_code, numeric_cell, rounded, send, table_rows)
 from .weekly_dax import DIMS, MACRO, MONEY_TOLERANCE
@@ -87,7 +87,7 @@ def key_issue(value, blank_flag, schemes=None):
         return "wire_null"
     if not isinstance(value, str):
         return "non_text"
-    if not value:
+    if not value.strip():
         return "empty"
     if value != value.strip():
         return "edge_space"
@@ -129,14 +129,13 @@ def scope_checks(rows, scope):
                     roster.add((scheme, cabinet))
         checks[kind] = dict(rows_scanned=count, schemes=sorted(seen_schemes), cabinets=len(cabinets),
                             scheme_errors=dict(scheme_errors), cabinet_errors=dict(cabinet_errors))
-    # A confirmed BLANK in the directory alone is not a cabinet. Keep the
-    # group for validation and counting; never accept a BLANK in daily data.
+    # MP-01 excludes empty names. A null contradicting the source flag is
+    # still a transport error, not evidence that the cabinet was unnamed.
     rejected = []
     for part, detail in checks.items():
         if detail["scheme_errors"]:
             rejected.append(f"схема ({part})")
-        allowed = {"dax_blank"} if part == "scope" else set()
-        if detail["cabinet_errors"].keys() - allowed:
+        if detail["cabinet_errors"].keys() - {"dax_blank", "empty"}:
             rejected.append(f"кабинет ({part})")
     if rejected:
         return checks, "Отклонены ключи: " + ", ".join(rejected)
@@ -175,7 +174,7 @@ def split(data, scope, days, counts, diagnostics):
         value = row[DAY_KEY]
         if kind == "scope":
             check(value is None, "Лишний DayKey в части scope")
-            key = (scheme, cabinet or None)
+            key = (scheme, None if blank_cabinet(cabinet) else cabinet)
         else:
             check(value is not None, f"Пустой DayKey в части {kind}: проверьте дату и время в календаре")
             day_key = str(value) if type(value) is int else value
@@ -200,6 +199,10 @@ def split(data, scope, days, counts, diagnostics):
                 if integer:
                     check(value >= 0 and (name != "FunnelEmpty" or value <= 1), f"Неверное поле {name}")
                 row[name] = value if integer else Decimal(str(value))
+        # Check the wire shape even for excluded rows, but never let them
+        # supply a day of coverage, a funnel source or any contribution.
+        if kind == "day" and blank_cabinet(cabinet):
+            continue
         groups[kind][key] = row
         counts[kind] += 1
 
@@ -279,8 +282,8 @@ def controls(groups, scope, days):
     for w, total in enumerate(pair):
         week = days[7*w:7*w+7]
         reconcile([r for d in week for r in daily[d]], total, ADDITIVE)
-        reconcile([r for d in week for r in by_day[d]], total, BRIDGE)
-    macros = {key: [aggregate(rows, (*BRIDGE, "RawRevenue", "RawGP")) if rows else None for rows in weeks]
+        reconcile([r for d in week for r in by_day[d]], total, FIELDS["macro"])
+    macros = {key: [aggregate(rows, FIELDS["macro"]) if rows else None for rows in weeks]
               for key, weeks in by_code.items()}
     for weeks in macros.values():
         for week in weeks:
@@ -439,9 +442,7 @@ def investigate(request, fetch):
                               "ВП факт API до расходов на РК. Наценка зависит от оценочной себестоимости.",
                               "Проценты и средняя цена при неположительном знаменателе не интерпретируются.",
                               "Все МАКРО по коду. Приоритеты выбирает аналитик. Причины требуют проверки."])
-        result["limits"].append("Кабинеты с B2B в начале или конце названия исключены.")
-        if info["blank_cabinet_groups"]:
-            result["limits"].append("В справочнике есть пустые имена. В дневных данных среза их нет. Проверьте привязки.")
+        result["limits"].append("Исключены все операции кабинетов без названия и с B2B в начале или конце названия.")
         if scope[0] == "CL":
             result["limits"].append("CL: выкупаемость только для всей пары. Подтвердите охват централизованной воронки.")
         return bounded(result)

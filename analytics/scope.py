@@ -34,17 +34,26 @@ def is_b2b(name):
     return label.startswith("B2B") or label.endswith("B2B")
 
 
+def blank_cabinet(name):
+    return name is None or (isinstance(name, str) and not name.strip())
+
+
 def retail_cabinet(name):
     return valid_name(name) and not is_b2b(name)
 
 
-# Keep BLANK in the source so missing bindings with activity cannot disappear
-# from either the control or the breakdown. Only the two edges identify B2B.
+# MP-01. DAX TRIM handles ASCII space only. Normalize the other whitespace
+# characters accepted by XMLA before testing for an empty name or B2B edges.
 RETAIL_FILTER = """FILTER(
     VALUES('Справочник кабинеты'[Кабинет]),
-    VAR __name = SUBSTITUTE(SUBSTITUTE('Справочник кабинеты'[Кабинет], UNICHAR(9), " "), UNICHAR(10), " ")
-    VAR __label = UPPER(TRIM(SUBSTITUTE(SUBSTITUTE(__name, UNICHAR(13), " "), UNICHAR(160), " ")))
-    RETURN LEFT(__label, 3) <> "B2B" && RIGHT(__label, 3) <> "B2B"
+    VAR __s1 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE('Справочник кабинеты'[Кабинет], UNICHAR(9), " "), UNICHAR(10), " "), UNICHAR(13), " ")
+    VAR __s2 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(__s1, UNICHAR(133), " "), UNICHAR(160), " "), UNICHAR(5760), " ")
+    VAR __s3 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(__s2, UNICHAR(8192), " "), UNICHAR(8193), " "), UNICHAR(8194), " "), UNICHAR(8195), " ")
+    VAR __s4 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(__s3, UNICHAR(8196), " "), UNICHAR(8197), " "), UNICHAR(8198), " "), UNICHAR(8199), " ")
+    VAR __s5 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(__s4, UNICHAR(8200), " "), UNICHAR(8201), " "), UNICHAR(8202), " ")
+    VAR __s6 = SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(__s5, UNICHAR(8232), " "), UNICHAR(8233), " "), UNICHAR(8239), " ")
+    VAR __label = UPPER(TRIM(SUBSTITUTE(SUBSTITUTE(__s6, UNICHAR(8287), " "), UNICHAR(12288), " ")))
+    RETURN LEN(__label) > 0 && LEFT(__label, 3) <> "B2B" && RIGHT(__label, 3) <> "B2B"
 )"""
 
 

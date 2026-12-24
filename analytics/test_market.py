@@ -2,6 +2,7 @@
 from dataclasses import replace
 from datetime import date, timedelta
 import json
+from pathlib import Path
 import re
 import unittest
 from unittest.mock import patch
@@ -126,15 +127,50 @@ class Market(unittest.TestCase):
         data["row_count"] += 1
         self.assert_blocked(data)
 
-    def test_blank_or_b2b_cannot_enter_activity_even_when_numbers_match(self):
-        for name, flag, issue in [(None, 1, "dax_blank"), ("B2B-private", 0, "b2b"),
-                                  ("private_b2b", 0, "b2b")]:
+    def test_unassigned_activity_is_excluded_before_any_market_calculation(self):
+        for channel, market in (("CL", "YD"), ("ЕКОМ", "YD")):
+            data = fixture()
+            if channel == "ЕКОМ":
+                for r in data["rows"]:
+                    r[1] = channel
+                    r[3] = {"C&C": "FBO", "express": "FBP"}.get(r[3], r[3])
+            clean = self.run_case(data, channel=channel, market=market, output_mode="full")
+            self.assertEqual(clean["status"], "PRELIMINARY")
+            # Independent totals and macros have the correct named-only slice.
+            # Extra daily data must not supply sales, orders or a second funnel.
+            for name, flag, key in [(None, 1, 20261207), ("", 0, 20261214), (" \t\u00a0\u202f", 0, 20261220)]:
+                extra = rows(data, "day", DayKey=key)[0].copy()
+                update(extra, Кабинет=name, CabinetBlank=flag, Qty=30, GP=-12345, Created=98765,
+                       **{"Схема работы": "DBS"})
+                data["rows"].append(extra)
+                data["row_count"] += 1
+            data["rows"].reverse()
+            result = self.run_case(data, channel=channel, market=market, output_mode="full")
+            self.assertEqual(result["status"], "PRELIMINARY", result)
+            for field in ("totals", "macro", "scope", "checks", "row_counts"):
+                self.assertEqual(result[field], clean[field])
+            self.assertEqual(result["totals"]["qty"], [14, 21])
+            # A total that still includes an excluded operation is inconsistent.
+            update(rows(data, "total", DayKey=20261213)[0], Qty=44, RawQty=44, Price=700/44)
+            self.assert_blocked(data, channel=channel, market=market)
+
+    def test_excluded_day_does_not_hide_corrupt_response_structure(self):
+        for invalid in (dict(DayKey=20261221), dict(RawGP=12), {"МАКРО код":"private"}):
+            data = fixture()
+            extra = rows(data, "day")[0].copy()
+            update(extra, Кабинет=None, CabinetBlank=1, **invalid)
+            data["rows"].append(extra)
+            data["row_count"] += 1
+            self.assert_blocked(data)
+
+    def test_b2b_cannot_enter_activity_even_when_numbers_match(self):
+        for name in ("B2B-private", "private_b2b"):
             for kind in ("scope", "day"):
                 data = fixture()
-                update(rows(data, kind)[0], Кабинет=name, CabinetBlank=flag)
+                update(rows(data, kind)[0], Кабинет=name)
                 result = self.run_case(data)
                 self.assertEqual(result["status"], "BLOCKED")
-                self.assertEqual(result["scope_checks"][kind]["cabinet_errors"], {issue:1})
+                self.assertEqual(result["scope_checks"][kind]["cabinet_errors"], {"b2b":1})
                 self.assertFalse({"totals", "macro", "rules"} & result.keys())
                 self.assertNotIn("private", json.dumps(result))
         data = fixture()
@@ -165,15 +201,26 @@ class Market(unittest.TestCase):
                 self.assertIn(f"""TREATAS({{"{c}"}}, 'Справочник кабинеты'[Канал])""", q)
                 self.assertIn(f"""TREATAS({{"{m}"}}, 'Справочник кабинеты'[Маркетплейс])""", q)
                 self.assertEqual({s for s in ("C&C", "express", "FBO", "FBP", "FBS", "DBS") if f'"{s}"' in q}, set(choices))
-                self.assertRegex(q, r'LEFT\(__label, 3\) <> "B2B" && RIGHT\(__label, 3\) <> "B2B"')
-                for code in (9,10,13,160):
+                self.assertIn('LEN(__label) > 0 && LEFT(__label, 3) <> "B2B" && RIGHT(__label, 3) <> "B2B"', q)
+                for code in (9,10,13,160,8199,8201,8239,12288):
                     self.assertIn(f"UNICHAR({code})",q)
-                self.assertEqual(q.count("__CabinetFilter"), 6)  # definition and all five UNION branches
+                totals = q.split("RETURN\nUNION(")[1].split("SELECTCOLUMNS(")[0]
+                self.assertEqual(totals.count("__CabinetFilter"), 2)
+                for part in ("day", "macro"):
+                    section = q.split(f"VAR __{part}Rows = ")[1].split("\n)")[0]
+                    self.assertIn("__CabinetFilter", section)
                 for measure in ("Оборот факт API, руб", "Оборот созданный API, руб", "Прибыль валовая факт API, руб",
                                 "Оборот факт API, шт", "Выкупаемость факт API, %", "Наценка API, %", "Средняя цена"):
                     self.assertIn(f"[{measure}]", q)
                 for unsafe in ("TOPN", "Товар_Но", "по РК", "План продажи", "Остатки", "cab-a"):
                     self.assertNotIn(unsafe, q)
+
+    def test_manual_controls_use_the_same_cabinet_filter_as_the_market(self):
+        from .scope import RETAIL_FILTER
+        audit = (Path(__file__).parents[1]/"audit/first_checks.dax").read_text(encoding="utf-8")
+        for step in ("Q2", "Q3", "Q4", "Q5"):
+            part = re.split(r"^// Q\d+[ab]?\.", audit.split("// " + step + ".")[1], maxsplit=1, flags=re.M)[0]
+            self.assertIn(" ".join(RETAIL_FILTER.split()), " ".join(part.split()), step)
 
     def test_unknown_filters_bad_dates_and_modes_never_reach_ssas(self):
         for options in [dict(channel="ECOM"), dict(market="WB "), dict(channel=["CL"]), dict(end_date="2026-02-29"),
@@ -294,8 +341,8 @@ class Market(unittest.TestCase):
         data["rows"].reverse()
         self.assertEqual(self.run_case(data), result)
         q = self.calls[0][1]
-        for field in ("Схема работы", "Кабинет"):
-            self.assertEqual(q.count(f"ISBLANK('Справочник кабинеты'[{field}])"), 2)
+        for field, flag in (("Схема работы", "SchemeBlank"), ("Кабинет", "CabinetBlank")):
+            self.assertEqual(q.count(f'''"{flag}", IF(ISBLANK('Справочник кабинеты'[{field}]), 1, 0)'''), 2)
 
     def test_classify_key_defects_without_repairing_or_publishing_them(self):
         for field, value, issue in [("Кабинет", "", "empty"), ("Кабинет", 9654321, "non_text"),
@@ -448,6 +495,11 @@ class Market(unittest.TestCase):
             self.assert_blocked(invalid)
 
     def test_no_hidden_cancellation_between_days_or_macros(self):
+        for field in ("GP", "Revenue"):
+            data = fixture()
+            for r in rows(data, "macro")[:2]:
+                r[COLUMNS.index("Raw" + field)] += .01
+            self.assert_blocked(data)
         data = fixture()
         a = rows(data, "macro", **{"МАКРО код": "A"})
         update(a[0], GP=21, RawGP=21)

@@ -15,10 +15,10 @@ from mcp.server.fastmcp import FastMCP
 
 if __package__:
     from . import p1
-    from .scope import RETAIL_FILTER, Channel, Market, Scheme, allowed_schemes, check_version, retail_cabinet
+    from .scope import RETAIL_FILTER, Channel, Market, Scheme, allowed_schemes, blank_cabinet, check_version, retail_cabinet
 else:
     import p1
-    from scope import RETAIL_FILTER, Channel, Market, Scheme, allowed_schemes, check_version, retail_cabinet
+    from scope import RETAIL_FILTER, Channel, Market, Scheme, allowed_schemes, blank_cabinet, check_version, retail_cabinet
 
 HERE = Path(__file__).resolve().parent
 FIELDS = {"rev":"Оборот факт API, руб", "cost":"Себестоимость факт API, руб",
@@ -84,7 +84,10 @@ def dax(start, end, filters, plan, split=False, signals=False, *, plan_scope=Fal
             args.append('TREATAS({"'+v.replace('"','""')+'"},'+DIMS[k]+')')
     # A cabinet filter on the entire query hides plan measures. Apply it only
     # to the sales expressions in MTD. An explicit cabinet is already vetted.
-    if not plan and not filters.get("cabinet"):
+    preamble = ""
+    if plan:
+        preamble = f"VAR __CabinetFilter = {RETAIL_FILTER}\nRETURN\n"
+    elif not filters.get("cabinet"):
         args.append(RETAIL_FILTER)
     fields = FIELDS.copy()
     # CL funnel metrics describe the market, not the individual P1 offer.
@@ -93,15 +96,16 @@ def dax(start, end, filters, plan, split=False, signals=False, *, plan_scope=Fal
     for alias,measure in fields.items():
         value = f"[{measure}]"
         if plan:
-            value = f"CALCULATE({value}, KEEPFILTERS({RETAIL_FILTER}))"
+            value = f"CALCULATE({value}, KEEPFILTERS(__CabinetFilter))"
         args.append(f'"{alias}", {value}')
-    if not split:
-        args.append('''"UnmappedSales", CALCULATE(COUNTROWS('Продажи'),
-    KEEPFILTERS('Продажи'[order_type] = "Учтенный"),
-    KEEPFILTERS('Справочник кабинеты'[Кабинет] = BLANK()))''')
     if plan:
         args.extend(f'"{alias}", [{measure}]' for alias,measure in PLAN.items())
-    return "EVALUATE SUMMARIZECOLUMNS(\n"+",\n".join(args)+f"\n) ORDER BY {DAY}"
+    table = "SUMMARIZECOLUMNS(\n"+",\n".join(args)+"\n)"
+    if split:
+        # Compute the source flag outside SUMMARIZECOLUMNS so it cannot make
+        # otherwise empty day × item × cabinet combinations appear.
+        table = f'''ADDCOLUMNS({table}, "CabinetBlank", IF(ISBLANK({DIMS["cabinet"]}), 1, 0))'''
+    return f"EVALUATE {preamble}{table} ORDER BY {DAY}"
 
 
 async def fetch(params, query, limit):
@@ -126,7 +130,7 @@ def daily_rows(payload, start, end, filters, plan=False, *, plan_scope=False):
         return col.split("[")[-1].rstrip("]")
     names = [name(col) for col in payload["columns"]]
     expected = {name(DIMS[k]):k for k in daily_keys(filters,plan)}
-    required = ["Дата",*expected,*FIELDS,"UnmappedSales",*(PLAN if plan else {})]
+    required = ["Дата",*expected,*FIELDS,*(PLAN if plan else {})]
     if len(set(names))!=len(names) or set(names)!=set(required):
         raise ValueError("Схема MCP не совпадает с шаблоном")
     rows = payload["rows"]
@@ -137,10 +141,6 @@ def daily_rows(payload, start, end, filters, plan=False, *, plan_scope=False):
     members = set()
     for row in rows:
         values = dict(zip(names,row,strict=True))
-        # COUNTROWS returns BLANK for an empty table.
-        unassigned = values.pop("UnmappedSales")
-        if unassigned is not None and (type(unassigned) is not int or unassigned != 0):
-            raise ValueError("Проверьте привязку кабинетов в учтённых продажах")
         dims = {}
         for key,k in expected.items():
             value = values.pop(key)
@@ -309,7 +309,7 @@ def matched_offers(payload, filters, controls):
     """Reject partial/duplicate offers. Compare each day's four measures to control totals."""
     names = [c.split("[")[-1].rstrip("]") for c in payload["columns"]]
     dim = {k:DIMS[k].split("[")[-1].rstrip("]") for k in DETAIL_KEYS}
-    fixed = {"Дата",*dim.values(),*FIELDS}
+    fixed = {"Дата",*dim.values(),*FIELDS,"CabinetBlank"}
     extra = set(names)-fixed
     signals = set(detail_signals(filters))
     if (payload.get("truncated") is not False or len(payload["rows"]) != payload.get("row_count")
@@ -328,12 +328,18 @@ def matched_offers(payload, filters, controls):
         r = dict(zip(names,raw,strict=True))
         if any(filters.get(k) and r[dim[k]] != filters[k] for k in PLAN_KEYS):
             raise ValueError("Смена границ детализации")
+        item,cab = r[dim["item"]],r[dim["cabinet"]]
+        flag = r["CabinetBlank"]
+        if (type(flag) is not int or flag not in (0,1) or
+                (flag and cab not in (None,"")) or (not flag and cab is None)):
+            raise ValueError("Название кабинета не соответствует признаку пустоты")
         d = date.fromisoformat(r["Дата"].split("T")[0])
         scheme = r[dim["scheme"]]
         if (d,scheme) not in checks:
             raise ValueError("Схема работы или дата вне контрольного среза")
+        if blank_cabinet(cab):
+            continue
         day = days[d]
-        item,cab = r[dim["item"]],r[dim["cabinet"]]
         if not retail_cabinet(cab):
             raise ValueError("Кабинет не определён или вне среза")
         if not item or (day,scheme,item,cab) in seen:
@@ -458,7 +464,7 @@ class Analytics(FastMCP):
     async def investigate(self, end_date:str, market:Market, channel:Channel, category:str="", brand:str="", item:str="",
                           cabinet:str="", mode:Literal["weekly","trend","mtd","p1"]="weekly", scheme:Scheme="") -> dict:
         """One channel per call: CL or ЕКОМ (Cyrillic). Never combine channels.
-        Exclude cabinet names starting or ending with B2B in both channels.
+        Exclude unnamed cabinets and names starting or ending with B2B in both channels.
         CL sales: OZON/WB C&C,DBS; YD C&C,DBS,express,FBS. For mtd and p1 omit C&C and express.
         ЕКОМ: OZON FBO,FBP,FBS; WB FBO,FBP; YD DBS,FBO,FBP,FBS.
         scheme=Схема работы; omit for all allowed schemes in this channel and market.

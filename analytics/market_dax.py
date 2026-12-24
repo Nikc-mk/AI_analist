@@ -25,7 +25,7 @@ def parameters(request):
 
 
 def query(scope, days):
-    # Use the same non-B2B population for the roster, totals, days and macros.
+    # Both weekly controls, daily facts and macros use the same named cabinets.
     channel, market, schemes = scope
     dims = {k: f"'Справочник кабинеты'[{k}]" for k in DIMS}
     dims.update({DAY: "'Календарь'[Дата]", MACRO: f"'Справочник товар'[{MACRO}]"})
@@ -37,6 +37,11 @@ def query(scope, days):
         variables.append(f"VAR {var} = TREATAS({{{names}}}, {dims[key]})")
         filters.append(var)
     variables.append(f"VAR __CabinetFilter = {RETAIL_FILTER}")
+    # Only the measure-free directory retains BLANK for blank_cabinet_groups.
+    cabinet = dims[DIMS[3]]
+    variables.append(f"VAR __RosterFilter = FILTER(VALUES({cabinet}), "
+                     f"ISBLANK({cabinet}) || {cabinet} IN __CabinetFilter)")
+    roster_filters = [*filters, "__RosterFilter"]
     filters.append("__CabinetFilter")
 
     def window(i, j):
@@ -89,6 +94,7 @@ def query(scope, days):
         dates = [] if kind == "scope" else [window(0, 13)]
         name = "__" + kind + "Rows"
         # No SUMMARIZECOLUMNS inside CALCULATETABLE: compatible with older 1600 engines.
-        variables.append(f"VAR {name} = " + call("SUMMARIZECOLUMNS", *group.values(), *filters, *dates, *expressions))
+        selected = roster_filters if kind == "scope" else filters
+        variables.append(f"VAR {name} = " + call("SUMMARIZECOLUMNS", *group.values(), *selected, *dates, *expressions))
         branches.append(call("SELECTCOLUMNS", name, *project(kind, group | values)))
     return "EVALUATE\n" + "\n".join(variables) + "\nRETURN\n" + call("UNION", *branches)

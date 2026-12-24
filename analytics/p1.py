@@ -5,9 +5,9 @@ from math import ceil, fsum, isfinite
 
 
 if __package__:
-    from .scope import CHANNELS, MATRIX, PLAN_MATRIX, retail_cabinet
+    from .scope import CHANNELS, MATRIX, PLAN_MATRIX, blank_cabinet, retail_cabinet
 else:
-    from scope import CHANNELS, MATRIX, PLAN_MATRIX, retail_cabinet
+    from scope import CHANNELS, MATRIX, PLAN_MATRIX, blank_cabinet, retail_cabinet
 
 TARGET = .80
 API_COST_NOTE = ("GP-01: оборот и ВП — самостоятельные меры факт API. Себестоимость — условная средняя "
@@ -214,6 +214,18 @@ def check_scheme_plans(rows, plan, scheme_plans):
     return {s:p["gp"]["gap"] for s,p in scheme_plans.items() if p["gp"]["gap"]>0}
 
 
+def scoped_offers(channel, rows):
+    # The control GP is already filtered in SSAS. A missing column is not
+    # the same as an explicitly blank cabinet on an offer.
+    selected = []
+    for row in rows:
+        if row.get("channel") != channel:
+            raise ValueError("Обнаружен другой канал")
+        if "cab" not in row or not blank_cabinet(row["cab"]):
+            selected.append(row)
+    return selected
+
+
 def financial(channel, gp, rows, plan=None, year=None, scheme_plans=None):
     """Reconcile supplied GP to the two control totals, never infer it from cost."""
     if channel not in CHANNELS:
@@ -221,10 +233,9 @@ def financial(channel, gp, rows, plan=None, year=None, scheme_plans=None):
     if any(len(pair)!=2 or any(type(x) not in (int,float) or not isfinite(x) for x in pair)
            for pair in (gp,year) if pair is not None):
         raise ValueError("Неполная контрольная пара")
+    rows = scoped_offers(channel, rows)
     matrix = PLAN_MATRIX if plan is not None else MATRIX
     for row in rows:
-        if row.get("channel") != channel:
-            raise ValueError("Обнаружен другой канал")
         if ("cab" in row or plan is not None) and not retail_cabinet(row.get("cab")):
             raise ValueError("Кабинет не определён или вне среза")
         if ("market" in row or "scheme" in row or plan is not None) and (
@@ -355,7 +366,7 @@ def prepare(case):
     if case["channel"] is None:
         base.update(case["extract"])
         return views, dict(delta=change(gp),flags=[])
-    rows = case["rows"]
+    rows = scoped_offers(case["channel"], case["rows"])
     for k in ("rev","cost","units","refunds"):
         base[k] = total(rows,k)
     plan = scheme_plans = None

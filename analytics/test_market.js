@@ -145,7 +145,7 @@ test("scope and weekly checks coexist without daily conclusions or raw identifie
   expect(JSON.stringify(result)).not.toMatch(/private|PRIVATE_|cab-a|"(rows|totals|profiles|Created|RawCreated)":/)
 })
 
-test("unassigned cabinet groups stay visible but unassigned or B2B activity blocks", async () => {
+test("unassigned activity does not enter the summary; corrupt keys and B2B still fail", async () => {
   const data = structuredClone(table)
   const blank = data.columns.indexOf("[CabinetBlank]")
   const orphan = [...data.rows.find(r => r[0] === "scope")]
@@ -153,12 +153,24 @@ test("unassigned cabinet groups stay visible but unassigned or B2B activity bloc
   orphan[blank] = 1
   data.rows.push(orphan)
   data.row_count++
-  expect(await fixture(data).run()).toMatchObject({
+  const day = data.rows.find(r => r[0] === "day")
+  const extra = [...day]
+  extra[4] = null
+  extra[blank] = 1
+  extra[data.columns.indexOf("[GP]")] = 9654321
+  extra[data.columns.indexOf("[Qty]")] = 30
+  data.rows.push(extra)
+  data.row_count++
+  const { run, calls } = fixture(data)
+  const overview = await run()
+  expect(calls).toHaveLength(1)
+  expect(overview).toMatchObject({
     status: "PRELIMINARY", scope: { cabinet_count: 4, blank_cabinet_groups: 1,
       created_cabinets_by_scheme: { "C&C": [1, 1] } },
+    totals: { qty: [14, 21], gp_growth_pct: 10, created_revenue_growth_pct: 20 },
   })
-  const day = data.rows.find(r => r[0] === "day")
-  for (const [name, flag, code] of [[null, 1, "dax_blank"], ["PRIVATE_b2b", 0, "b2b"]]) {
+  expect(JSON.stringify(overview)).not.toContain("9654321")
+  for (const [name, flag, code] of [[null, 0, "wire_null"], ["PRIVATE_b2b", 0, "b2b"]]) {
     day[4] = name
     day[blank] = flag
     const result = await fixture(data).run()

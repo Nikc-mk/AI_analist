@@ -18,12 +18,12 @@ END = date(2026,6,14)
 SCOPE = dict(channel="CL",market="WB",category="P4")
 FACT_COLUMNS = ["Календарь[Дата]","Справочник кабинеты[Канал]","[rev]","[cost]","[gp]","[qty]",
                 "Справочник кабинеты[Маркетплейс]","Справочник товар[ПЛАН код]","Справочник кабинеты[Схема работы]"]
-DAILY_COLUMNS = FACT_COLUMNS + ["[UnmappedSales]"]
+OFFER_KEYS = ["[Товар_Но]","[Кабинет]","[CabinetBlank]"]
 
 
 def fixture():
-    return {"columns":[*DAILY_COLUMNS,"[plan_gp]","[plan_rev]"],
-            "rows":[[(START+timedelta(days=i)).isoformat()+"T00:00:00","CL",100,70,30,1,"WB","P4","DBS",None,40,100]
+    return {"columns":[*FACT_COLUMNS,"[plan_gp]","[plan_rev]"],
+            "rows":[[(START+timedelta(days=i)).isoformat()+"T00:00:00","CL",100,70,30,1,"WB","P4","DBS",40,100]
                     for i in range(14)],"row_count":14,"truncated":False}
 
 
@@ -55,8 +55,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                        lambda x:x["rows"][0].__setitem__(7,"P5"),
                        lambda x:x["rows"][0].__setitem__(8,None),
                        lambda x:x["rows"][0].__setitem__(8,"FBO"),
-                       lambda x:x["rows"][0].__setitem__(9,1),
-                       lambda x:x["rows"][0].__setitem__(11,None),
+                       lambda x:x["rows"][0].__setitem__(9,None),
                        lambda x:x["rows"][0].__setitem__(10,None),
                        lambda x:x["rows"].pop()]:
             data = fixture()
@@ -74,13 +73,15 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                     read.assert_not_awaited()
             for plan in (True,False):
                 q = server.dax(START,END,dict(channel=channel,market="YD"),plan)
-                self.assertIn('"B2B"',q)
+                self.assertEqual(q.count('LEN(__label) > 0 && LEFT(__label, 3) <> "B2B"'),1)
+                self.assertNotIn("UnmappedSales",q)
                 self.assertIn("LEFT(",q)
                 self.assertIn("RIGHT(",q)
                 if plan:
                     self.assertIn('"plan_gp", [Прибыль валовая план, руб]',q)
                     self.assertIn('"plan_rev", [Оборот план, руб]',q)
-                    self.assertNotIn("Кабинет",q.split('"rev",')[0])
+                    self.assertNotIn("Кабинет",q.split("SUMMARIZECOLUMNS(")[1].split('"rev",')[0])
+                    self.assertEqual(q.count("KEEPFILTERS(__CabinetFilter)"),4)
         for mode in ("p1","mtd"):
             with patch.object(prod.adapter,"daily") as read:
                 with self.assertRaises(ValueError):
@@ -130,14 +131,32 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 server.p1.financial("CL",[3,3],[row],plan)
 
+    def test_blank_offers_are_not_assigned_to_the_named_offer_or_its_plan(self):
+        plan = server.p1.plan_bridge(6,10,8,16)
+        named = dict(key="A",sku="T",channel="CL",market="WB",scheme="DBS",cab="A",
+                     rev=[5,5],gp=[3,3],cost=[2,2])
+        for value in (None, "", " \t\u00a0"):
+            unassigned = named | dict(key="excluded",cab=value,gp=[30,-30])
+            result = server.p1.financial("CL",[3,3],[unassigned,named],plan)
+            self.assertEqual(result["flags"],["A04"])
+            self.assertEqual(result["plan"]["gp"]["gap"],2)
+            self.assertNotIn("excluded",str(result))
+            with self.assertRaises(ValueError):
+                server.p1.financial("CL",[33,-27],[unassigned,named],plan)
+
+        ledger = named | dict(units=[1,1],price=[5,5],unit_cost=[2,2],refunds=[0,0])
+        case = dict(rows=[ledger],channel="CL",days=[7,7],gp=[3,3],plan=[8,16])
+        mixed = case | dict(rows=[ledger,ledger | dict(cab=None,key="excluded")])
+        self.assertEqual(server.p1.prepare(mixed),server.p1.prepare(case))
+
     def test_cl_p1_does_not_assign_central_signals_to_an_offer(self):
         f = dict(channel="CL",market="YD",category="P4")
         data = fixture()
         sales = [[r[0],"CL",*r[2:6],"YD","P4",s] for r in data["rows"] for s in ("DBS","FBS")]
-        controls = server.daily_rows(data|dict(columns=DAILY_COLUMNS,rows=[r+[None] for r in sales],
+        controls = server.daily_rows(data|dict(columns=FACT_COLUMNS,rows=sales,
                                                 row_count=len(sales)),START,END,f,plan_scope=True)
-        detail = data|dict(columns=FACT_COLUMNS+["[Товар_Но]","[Кабинет]",*server.SIGNALS],
-                           rows=[r+["T",r[8]+"-A"]+([10,5,3,2,1] if r[8]=="DBS" else [None]*5)
+        detail = data|dict(columns=FACT_COLUMNS+OFFER_KEYS+list(server.SIGNALS),
+                           rows=[r+["T",r[8]+"-A",0]+([10,5,3,2,1] if r[8]=="DBS" else [None]*5)
                                  for r in sales],row_count=len(sales))
         offers = server.matched_offers(detail,f,controls)
         result = server.p1.financial("CL",[420,420],offers)
@@ -177,15 +196,52 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             if not scheme:
                 self.assertIn('TREATAS({"DBS","FBO","FBP","FBS"}',query)
 
+    def test_unnamed_details_are_dropped_before_matching_named_controls(self):
+        data = fixture()
+        columns = FACT_COLUMNS+OFFER_KEYS
+        for channel, scheme in (("CL","DBS"),("ЕКОМ","FBO")):
+            filters = SCOPE|dict(channel=channel,scheme=scheme)
+            rows = [[r[0],channel,*r[2:8],scheme] for r in data["rows"]]
+            controls = server.daily_rows(data|dict(columns=FACT_COLUMNS,rows=rows),START,END,filters)
+            detail = [r+["T1","Cab",0] for r in rows]
+            for name in (None,""," \t\u00a0"):
+                unassigned = detail[0].copy()
+                unassigned[5], unassigned[10] = 30, name
+                unassigned[11] = int(name is None)
+                mixed = data|dict(columns=columns,rows=[unassigned,*detail],row_count=len(detail)+1)
+                offers = server.matched_offers(mixed,filters,controls)
+                self.assertEqual([(o["cab"],o["qty"]) for o in offers],[("Cab",[7,7])])
+
+    def test_lost_cabinet_name_cannot_silently_remove_non_sales_signals(self):
+        f = SCOPE|dict(channel="ЕКОМ",scheme="FBP")
+        query = server.dax(START,END,f,False,True,True,plan_scope=True)
+        self.assertIn('"CabinetBlank", IF(ISBLANK(',query)
+        data = fixture()
+        sales = [[r[0],"ЕКОМ",*r[2:8],"FBP"] for r in data["rows"]]
+        controls = server.daily_rows(data|dict(columns=FACT_COLUMNS,rows=sales),START,END,f)
+        named = [r+["T1","Cab",0,10,5,3,2,0] for r in sales]
+        other = [[r[0],"ЕКОМ",0,0,0,0,*r[6:],"T1","Cab2",0,0,0,0,0,1] for r in sales]
+        source = data|dict(columns=FACT_COLUMNS+OFFER_KEYS+list(server.SIGNALS),
+                           rows=named+other,row_count=len(named)+len(other))
+        offers = server.matched_offers(source,f,controls)
+        self.assertEqual(offers[1]["ads"],[7,7])
+        for r in other:
+            r[10] = None
+        with self.assertRaises(ValueError):
+            server.matched_offers(source,f,controls)
+        for r in other:
+            r[11] = 1
+        self.assertEqual(server.matched_offers(source,f,controls),offers[:1])
+
     def test_non_fbo_zero_cannot_become_a_stockout(self):
         data = fixture()
         ordinary = ["shows","clicks","carts","orders","ads"]
         for channel, scheme in (("CL","DBS"),("ЕКОМ","FBO")):
             filters = SCOPE|dict(channel=channel,scheme=scheme)
             rows = [[r[0],channel,*r[2:8],scheme] for r in data["rows"]]
-            controls = server.daily_rows(data|dict(columns=DAILY_COLUMNS,rows=[r+[None] for r in rows]),START,END,filters)
-            columns = FACT_COLUMNS+["[Товар_Но]","[Кабинет]"]+[f"[{k}]" for k in ordinary]
-            detail = [r+["T1","Cab",10,5,3,2,1] for r in rows]
+            controls = server.daily_rows(data|dict(columns=FACT_COLUMNS,rows=rows),START,END,filters)
+            columns = FACT_COLUMNS+OFFER_KEYS+[f"[{k}]" for k in ordinary]
+            detail = [r+["T1","Cab",0,10,5,3,2,1] for r in rows]
             for name in (None,"B2B-Cab","Cab b2b"):
                 wrong = [r.copy() for r in detail]
                 for r in wrong:
@@ -217,15 +273,15 @@ class Checks(unittest.IsolatedAsyncioTestCase):
 
     async def test_mixed_ecom_sales_reconcile_even_without_version_metadata(self):
         async def daily(start,end,filters,plan,split=False,*,plan_scope=False):
-            extra = ["[plan_gp]","[plan_rev]"] if plan else ["[Товар_Но]","[Кабинет]"] if split else []
+            extra = ["[plan_gp]","[plan_rev]"] if plan else OFFER_KEYS if split else []
             rows = []
             for i in range((end-start).days+1):
                 for scheme,gp in (("FBO",10),("FBP",20)):
                     if plan and scheme=="FBP" and i in revised_days:
                         gp += .01
                     rows.append([str(start+timedelta(days=i)),"ЕКОМ",100,70,gp,1,"WB","P4",scheme]+
-                                 ([None,30,100] if plan else ["T1","Cab"] if split else [None]))
-            return dict(columns=(FACT_COLUMNS if split else DAILY_COLUMNS)+extra,rows=rows,row_count=len(rows),truncated=False), False
+                                 ([30,100] if plan else ["T1","Cab",0] if split else []))
+            return dict(columns=FACT_COLUMNS+extra,rows=rows,row_count=len(rows),truncated=False), False
 
         service = server.Analytics("PROD")
         args = SCOPE|dict(channel="ЕКОМ",mode="p1")
@@ -273,7 +329,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
 
     async def test_unit_gp_uses_unrounded_totals(self):
         data = fixture()
-        data["columns"] = DAILY_COLUMNS
+        data["columns"] = FACT_COLUMNS
         data["rows"] = [row[:-2] for row in data["rows"]]
         for i,row in enumerate(data["rows"]):
             row[4:6] = [1,1] if i<7 else [11,11]
@@ -286,15 +342,15 @@ class Checks(unittest.IsolatedAsyncioTestCase):
 
     async def test_api_profit_not_implied_by_cost_in_all_production_paths(self):
         async def daily(start,end,filters,plan,split=False,*,plan_scope=False):
-            extra = ["[plan_gp]","[plan_rev]"] if plan else ["[Товар_Но]","[Кабинет]"] if split else []
+            extra = ["[plan_gp]","[plan_rev]"] if plan else OFFER_KEYS if split else []
             rows = []
             for i in range((end-start).days+1):
                 day = start+timedelta(days=i)
                 # Revenue and revenue minus cost both rise. GP and GP/unit fall.
                 measures = [120,60,27,2] if (end-day).days<7 else [100,65,33,1]
                 rows.append([str(day),"CL",*measures,"WB","P4","DBS"]+
-                             ([None,40,140] if plan else ["T1","Cab"] if split else [None]))
-            return dict(columns=(FACT_COLUMNS if split else DAILY_COLUMNS)+extra,rows=rows,row_count=len(rows),truncated=False), True
+                             ([40,140] if plan else ["T1","Cab",0] if split else []))
+            return dict(columns=FACT_COLUMNS+extra,rows=rows,row_count=len(rows),truncated=False), True
 
         service = server.Analytics("PROD")
         with patch.object(service.adapter,"daily",side_effect=daily):
@@ -334,17 +390,17 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         async def daily(start,end,filters,plan,split=False,*,plan_scope=False):
             query = server.dax(start,end,filters,plan,split,plan_scope=plan_scope)
             self.assertEqual('"C&C"' in query, not (plan or plan_scope))
-            if not split:
-                self.assertIn('"UnmappedSales"',query)
+            self.assertIn('LEN(__label) > 0',query)
+            self.assertNotIn('"UnmappedSales"',query)
             statements.append(query)
-            extra = ["[plan_gp]","[plan_rev]"] if plan else ["[Товар_Но]","[Кабинет]"] if split else []
+            extra = ["[plan_gp]","[plan_rev]"] if plan else OFFER_KEYS if split else []
             rows = []
             for i in range((end-start).days+1):
                 day = start+timedelta(days=i)
                 gp = 31+(end-day).days
                 row = [str(day),"CL",100+gp,100,gp,1,"WB","P4","DBS"]
-                rows.append(row+([None,40,140] if plan else ["T1","Тестовый кабинет"] if split else [None]))
-            return dict(columns=(FACT_COLUMNS if split else DAILY_COLUMNS)+extra,rows=rows,row_count=len(rows),truncated=False,
+                rows.append(row+([40,140] if plan else ["T1","Тестовый кабинет",0] if split else []))
+            return dict(columns=FACT_COLUMNS+extra,rows=rows,row_count=len(rows),truncated=False,
                         data_version="PRIVATE_VERSION"), False
 
         service = server.Analytics("PROD")
@@ -397,7 +453,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             query = fetch.await_args.args[1]
             self.assertIn("""TREATAS({"WB"},'Справочник кабинеты'[Маркетплейс])""",query)
             self.assertIn("""TREATAS({"P4"},'Справочник товар'[ПЛАН код])""",query)
-            self.assertNotIn("[Кабинет]",query.split('"rev",')[0])
+            self.assertNotIn("[Кабинет]",query.split("SUMMARIZECOLUMNS(")[1].split('"rev",')[0])
             self.assertIn("""TREATAS({"DBS"},'Справочник кабинеты'[Схема работы])""",query)
             for mismatch in ({"source":"OTHER"},{"environment":"OTHER"}):
                 fetch.return_value = fixture() | mismatch
