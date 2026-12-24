@@ -12,7 +12,7 @@ profit — ВП, маржа, МАКРО · sales — продажи, оборо�
 | [ADS-02](cards/ADS-02.md) | advertising | * | * | * | critical | confirmed |
 | [CL-YD-001](cards/CL-YD-001.md) | profit, sales, advertising, buyout, funnel | CL | YD | * | critical | confirmed |
 | [DAX-001](cards/DAX-001.md) | funnel | * | * | * | critical | detected |
-| [GP-01](cards/GP-01.md) | profit, sales, planning | * | * | * | critical | confirmed |
+| [GP-01](cards/GP-01.md) | profit, sales, planning, advertising | * | * | * | critical | confirmed |
 | [MP-01](cards/MP-01.md) | * | * | * | * | critical | confirmed |
 | [PLAN-01](cards/PLAN-01.md) | planning | * | * | * | critical | confirmed |
 | [SALES-01](cards/SALES-01.md) | profit, sales, planning, buyout, advertising | * | * | * | critical | confirmed |
