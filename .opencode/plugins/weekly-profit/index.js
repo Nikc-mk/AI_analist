@@ -21,7 +21,7 @@ export default Plugin.define({
       }
       editor.add({
         name: "weekly_market",
-        description: "Build: начни недельный обзор одной пары канал × маркетплейс здесь. Все кабинеты и допустимые схемы вместе. end_date — последний день второй недели. Семь показателей площадки и все МАКРО по обороту и ВП факт API в одном запросе SSAS. Сам выбери направления проверки. PRELIMINARY — сверка, при BLOCKED остановись. Не снимай заданные фильтры ради вызова.",
+        description: "Build: начни недельный обзор одной пары канал × маркетплейс здесь. Все допустимые схемы факта без кабинетов B2B. end_date — последний день второй недели. Семь показателей площадки и все МАКРО по обороту и ВП факт API в одном запросе SSAS. Сам выбери направления проверки. PRELIMINARY — сверка, при BLOCKED остановись. Не снимай заданные фильтры ради вызова.",
         options: { codemode: false },
         input: {
           type: "object",
@@ -53,7 +53,7 @@ export default Plugin.define({
             channel: { type: "string", enum: ["CL"] },
             market: { type: "string", enum: ["YD"] },
             scheme: { type: "string", enum: ["DBS"] },
-            cabinet: { type: "string", minLength: 1, maxLength: 150 },
+            cabinet: { type: "string", minLength: 1, maxLength: 150, description: "Точное название. B2B в начале или конце исключены." },
             end_date: { type: "string", pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
             output_mode: {
               type: "string", enum: ["full", "percent_only"],

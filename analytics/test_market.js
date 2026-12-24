@@ -145,6 +145,32 @@ test("scope and weekly checks coexist without daily conclusions or raw identifie
   expect(JSON.stringify(result)).not.toMatch(/private|PRIVATE_|cab-a|"(rows|totals|profiles|Created|RawCreated)":/)
 })
 
+test("unassigned cabinet groups stay visible but unassigned or B2B activity blocks", async () => {
+  const data = structuredClone(table)
+  const blank = data.columns.indexOf("[CabinetBlank]")
+  const orphan = [...data.rows.find(r => r[0] === "scope")]
+  orphan[4] = null
+  orphan[blank] = 1
+  data.rows.push(orphan)
+  data.row_count++
+  expect(await fixture(data).run()).toMatchObject({
+    status: "PRELIMINARY", scope: { cabinet_count: 4, blank_cabinet_groups: 1,
+      created_cabinets_by_scheme: { "C&C": [1, 1] } },
+  })
+  const day = data.rows.find(r => r[0] === "day")
+  for (const [name, flag, code] of [[null, 1, "dax_blank"], ["PRIVATE_b2b", 0, "b2b"]]) {
+    day[4] = name
+    day[blank] = flag
+    const result = await fixture(data).run()
+    expect(result).toMatchObject({
+      status: "BLOCKED", step: "market", scope_checks: { day: { cabinet_errors: { [code]: 1 } } },
+      funnel_checks: { current: { funnel_days: null } },
+    })
+    expect(result).not.toHaveProperty("macro")
+    expect(JSON.stringify(result)).not.toMatch(/PRIVATE_|cab-a|"(totals|rows)":/)
+  }
+})
+
 test("unexpected diagnostic fields from a damaged market worker never reach the model", async () => {
   const dir = await mkdtemp(resolve(tmpdir(), "market-worker-"))
   try {

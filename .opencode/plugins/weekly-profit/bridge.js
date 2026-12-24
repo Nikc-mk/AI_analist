@@ -42,14 +42,14 @@ function validMarketCounts(counts) {
 
 function validScopeChecks(checks) {
   const codes = new Set(["invalid_flag", "dax_blank", "dax_conflict", "wire_null", "non_text",
-    "empty", "edge_space", "non_printable", "too_long", "case", "outside_matrix"])
+    "empty", "edge_space", "non_printable", "too_long", "case", "outside_matrix", "b2b"])
   const errors = (obj, rows) => obj && typeof obj === "object" && !Array.isArray(obj) &&
     Object.entries(obj).every(([key, n]) => codes.has(key) && count(n) && n > 0) &&
     Object.values(obj).reduce((a, b) => a + b, 0) <= rows
   return checks && Object.keys(checks).length === 2 && [checks.scope, checks.day].every(part =>
     part && Object.keys(part).length === 5 && count(part.rows_scanned) && part.rows_scanned <= 10000 &&
     count(part.cabinets) && part.cabinets <= part.rows_scanned && Array.isArray(part.schemes) &&
-    part.schemes.length <= 4 && part.schemes.every(s => ["DBS", "FBS", "FBO", "FBP"].includes(s)) &&
+    part.schemes.length <= 4 && part.schemes.every(s => ["C&C", "DBS", "express", "FBS", "FBO", "FBP"].includes(s)) &&
     errors(part.scheme_errors, part.rows_scanned) && errors(part.cabinet_errors, part.rows_scanned))
 }
 

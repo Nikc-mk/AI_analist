@@ -1,5 +1,5 @@
 """One read-only SSAS statement for both weeks and all market controls."""
-from .scope import allowed_schemes
+from .scope import RETAIL_FILTER, allowed_schemes
 from .weekly_dax import DAY, DIMS, MACRO, MEASURES, SOURCE_COLUMNS, period_days
 
 
@@ -25,8 +25,7 @@ def parameters(request):
 
 
 def query(scope, days):
-    # Only matrix values and validated dates reach DAX. No cabinet filter: use the
-    # dimension roster even for cabinets with no recorded activity in the window.
+    # Use the same non-B2B population for the roster, totals, days and macros.
     channel, market, schemes = scope
     dims = {k: f"'Справочник кабинеты'[{k}]" for k in DIMS}
     dims.update({DAY: "'Календарь'[Дата]", MACRO: f"'Справочник товар'[{MACRO}]"})
@@ -37,6 +36,8 @@ def query(scope, days):
         var = "__" + name + "Filter"
         variables.append(f"VAR {var} = TREATAS({{{names}}}, {dims[key]})")
         filters.append(var)
+    variables.append(f"VAR __CabinetFilter = {RETAIL_FILTER}")
+    filters.append("__CabinetFilter")
 
     def window(i, j):
         def literal(d):

@@ -8,7 +8,7 @@ import sys
 import knowledge
 from . import p1
 from .market_dax import COLUMNS, DAY_KEY, FIELDS, KEY_FLAGS, LIMIT, SALES, TOTAL_FIELDS, parameters, query
-from .scope import DataVersionError, check_version, valid_name
+from .scope import DataVersionError, check_version, is_b2b, valid_name
 from .weekly import (Block, Discrepancy, check, exchange,
                      macro_code, numeric_cell, rounded, send, table_rows)
 from .weekly_dax import DIMS, MACRO, MONEY_TOLERANCE
@@ -95,13 +95,16 @@ def key_issue(value, blank_flag, schemes=None):
         return "non_printable"
     if not valid_name(value):
         return "too_long"
-    if schemes is not None and value not in schemes:
-        return "case" if value.upper() in schemes else "outside_matrix"
+    if schemes is None:
+        return "b2b" if is_b2b(value) else None
+    if value not in schemes:
+        return "case" if value.casefold() in {s.casefold() for s in schemes} else "outside_matrix"
 
 
 def scope_checks(rows, scope):
     channel, market, schemes = scope
     checks = {}
+    roster = set()
     for kind in ("scope", "day"):
         scheme_errors, cabinet_errors = Counter(), Counter()
         seen_schemes, cabinets = set(), set()
@@ -122,27 +125,43 @@ def scope_checks(rows, scope):
                 cabinet_errors[issue] += 1
             else:
                 cabinets.add(cabinet)
+                if kind == "scope" and isinstance(scheme, str):
+                    roster.add((scheme, cabinet))
         checks[kind] = dict(rows_scanned=count, schemes=sorted(seen_schemes), cabinets=len(cabinets),
                             scheme_errors=dict(scheme_errors), cabinet_errors=dict(cabinet_errors))
-    if any(c["scheme_errors"] or c["cabinet_errors"] for c in checks.values()):
-        return checks
+    # A confirmed BLANK in the directory alone is not a cabinet. Keep the
+    # group for validation and counting; never accept a BLANK in daily data.
+    rejected = []
+    for part, detail in checks.items():
+        if detail["scheme_errors"]:
+            rejected.append(f"схема ({part})")
+        allowed = {"dax_blank"} if part == "scope" else set()
+        if detail["cabinet_errors"].keys() - allowed:
+            rejected.append(f"кабинет ({part})")
+    if rejected:
+        return checks, "Отклонены ключи: " + ", ".join(rejected)
+    if {s for s, _ in roster} != set(schemes):
+        return checks, "Не подтверждены все схемы площадки с непустыми кабинетами"
+    if (channel, market) == ("CL", "YD") and (len(roster) != 4 or checks["scope"]["cabinets"] != 4):
+        return checks, "Для CL YD не подтверждены четыре разных кабинета по одному на схему"
+    return checks, None
 
 
 def split(data, scope, days, counts, diagnostics):
-    channel, market, schemes = scope
+    channel, market, _ = scope
     groups = {k: {} for k in FIELDS}
     calendar = {day.strftime("%Y%m%d"): day for day in days}
     rows = list(table_rows(data, set(COLUMNS), LIMIT))
-    issues = scope_checks(rows, scope)
-    if issues:
-        diagnostics["scope_checks"] = issues
+    checks, issue = scope_checks(rows, scope)
+    if issue:
+        diagnostics["scope_checks"] = checks
     for row in rows:
         kind = row["Kind"]
         check(kind in groups, "Неизвестная часть ответа")
         if kind not in ("scope", "day"):
             check((row[DIMS[0]], row[DIMS[1]]) == (channel, market), "Изменился канал или маркетплейс")
             check(all(row[k] is None for k in KEY_FLAGS), "Лишний признак ключа в части " + kind)
-    if issues:
+    if issue:
         # An invalid breakdown is never used for aggregation. Only the two
         # independent weekly ROWs can still supply technical observations.
         rows = [r for r in rows if r["Kind"] == "total"]
@@ -156,7 +175,7 @@ def split(data, scope, days, counts, diagnostics):
         value = row[DAY_KEY]
         if kind == "scope":
             check(value is None, "Лишний DayKey в части scope")
-            key = (scheme, cabinet)
+            key = (scheme, cabinet or None)
         else:
             check(value is not None, f"Пустой DayKey в части {kind}: проверьте дату и время в календаре")
             day_key = str(value) if type(value) is int else value
@@ -185,15 +204,10 @@ def split(data, scope, days, counts, diagnostics):
         counts[kind] += 1
 
     check(set(groups["total"]) == {days[6], days[13]}, "Нужны два итога с верными датами")
-    if issues:
+    if issue:
         diagnostics["funnel_checks"] = funnel_checks(groups, days, totals_only=True)
-        rejected = [f"{name} ({part})" for part, detail in issues.items()
-                    for field, name in (("scheme_errors", "схема"), ("cabinet_errors", "кабинет")) if detail[field]]
-        raise Block("Отклонены ключи: " + ", ".join(rejected) + ". По воронке доступны только признаки недельных итогов.")
+        raise Block(issue + ". По воронке доступны только признаки недельных итогов.")
     roster = groups["scope"]
-    check({s for s, _ in roster} == set(schemes), "Не подтверждены все схемы площадки")
-    if (channel, market) == ("CL", "YD"):
-        check(len({c for _, c in roster}) == 4, "Для CL YD не подтверждены четыре кабинета")
     check(all((s, c) in roster for _, s, c in groups["day"]), "Кабинет вне справочника среза")
     return groups
 
@@ -236,20 +250,20 @@ def reconcile(rows, control, fields):
 def controls(groups, scope, days):
     channel, market, schemes = scope
     roster, totals = groups["scope"], groups["total"]
-    cabinets = {c for _, c in roster}
+    cabinets = {c for _, c in roster if c is not None}
 
     daily, by_day, by_code = defaultdict(list), defaultdict(list), defaultdict(lambda: [[], []])
-    sales = {s: [set(), set()] for s in schemes}
-    created_sources = set()
+    sources = {key: {s: [set(), set()] for s in schemes} for key in ("FactRows", "FunnelRows", "Created")}
     for (day, scheme, cabinet), row in groups["day"].items():
         daily[day].append(row)
-        if row["FactRows"]:
-            sales[scheme][int(day >= days[7])].add(cabinet)
-        if row["Created"]:
-            created_sources.add((scheme, cabinet))
-    check(all(all(weeks) for weeks in sales.values()), "Нет подтверждения продаж по схеме за одну из недель")
-    if (channel, market) == ("CL", "YD"):
-        check(len(created_sources) <= 1, "Созданный оборот CL YD отражён в нескольких кабинетах или схемах")
+        for key, sources_by_scheme in sources.items():
+            if row[key]:
+                sources_by_scheme[scheme][int(day >= days[7])].add(cabinet)
+    check(all(all(weeks) for weeks in sources["FactRows"].values()),
+          "Нет подтверждения продаж по схеме за одну из недель")
+    # Only CL / YD also requires exactly one cabinet per scheme (scope_checks).
+    if channel == "CL" and sum(any(weeks) for weeks in sources["Created"].values()) > 1:
+        raise FunnelBlock("Созданный оборот CL отражён на нескольких схемах")
     for (day, code), row in groups["macro"].items():
         by_day[day].append(row)
         by_code[code][int(day >= days[7])].append(row)
@@ -273,8 +287,14 @@ def controls(groups, scope, days):
             if week:
                 for key in ("Revenue", "GP"):
                     match(week[key], week["Raw" + key], "МАКРО " + key)
+
+    def counts(key):
+        return {s: [len(a), len(b)] for s, (a, b) in sources[key].items()}
+
     info = dict(channel=channel, market=market, schemes=list(schemes), cabinet_count=len(cabinets),
-                sales_cabinets_by_scheme={s: list(map(len, sales[s])) for s in schemes})
+                blank_cabinet_groups=sum(c is None for _, c in roster),
+                sales_cabinets_by_scheme=counts("FactRows"), funnel_cabinets_by_scheme=counts("FunnelRows"),
+                created_cabinets_by_scheme=counts("Created"))
     return pair, macros, info
 
 
@@ -419,8 +439,11 @@ def investigate(request, fetch):
                               "ВП факт API до расходов на РК. Наценка зависит от оценочной себестоимости.",
                               "Проценты и средняя цена при неположительном знаменателе не интерпретируются.",
                               "Все МАКРО по коду. Приоритеты выбирает аналитик. Причины требуют проверки."])
-        if "CL-YD-001" in rules:
-            result["limits"].append("CL / YD: созданный оборот централизован. Выкупаемость только для всей пары.")
+        result["limits"].append("Кабинеты с B2B в начале или конце названия исключены.")
+        if info["blank_cabinet_groups"]:
+            result["limits"].append("В справочнике есть пустые имена. В дневных данных среза их нет. Проверьте привязки.")
+        if scope[0] == "CL":
+            result["limits"].append("CL: выкупаемость только для всей пары. Подтвердите охват централизованной воронки.")
         return bounded(result)
     except FunnelBlock as exc:
         reason = str(exc)

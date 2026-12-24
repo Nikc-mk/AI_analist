@@ -8,10 +8,18 @@ ROW(
 
 // Q2. Сверка ВП и планов по каналу, площадке и схеме. Выполнить отдельно для CL и ЕКОМ.
 // Заменить 14.06.2026 на последнюю подтверждённую закрытую дату.
+// При UnmappedSales > 0 или пустом кабинете с фактом остановиться и сверить привязки. В Q2/Q4 фильтровать только факт:
+// прямой фильтр кабинета скроет план. Отношения считать по факту без B2B и плану того же охвата.
 EVALUATE
 VAR D = DATE(2026, 6, 14)
 VAR M = DATE(YEAR(D), MONTH(D), 1)
 VAR SelectedChannel = "CL" // Во втором запуске заменить на "ЕКОМ" (кириллица).
+VAR __retail = FILTER(
+    VALUES('Справочник кабинеты'[Кабинет]),
+    VAR __name = SUBSTITUTE(SUBSTITUTE('Справочник кабинеты'[Кабинет], UNICHAR(9), " "), UNICHAR(10), " ")
+    VAR __label = UPPER(TRIM(SUBSTITUTE(SUBSTITUTE(__name, UNICHAR(13), " "), UNICHAR(160), " ")))
+    RETURN LEFT(__label, 3) <> "B2B" && RIGHT(__label, 3) <> "B2B"
+)
 VAR AllowedPairs =
     FILTER(
         {
@@ -33,16 +41,18 @@ SUMMARIZECOLUMNS(
     // Для сверки с Q4 раскомментировать и подставить тот же ПЛАН код:
     // TREATAS({"<ПЛАН код>"}, 'Справочник товар'[ПЛАН код]),
     DATESBETWEEN('Календарь'[Дата], M, D),
-    "Revenue", [Оборот факт API, руб],
-    "Cost", [Себестоимость факт API, руб],
-    "GP", [Прибыль валовая факт API, руб],
-    "GPCheck", VAR P = [Прибыль валовая факт API, руб]
-               VAR RecordedGP = CALCULATE(SUM('Продажи'[profit_amount]), KEEPFILTERS('Продажи'[order_type] = "Учтенный"))
+    "UnmappedSales", CALCULATE(COUNTROWS('Продажи'), KEEPFILTERS('Продажи'[order_type] = "Учтенный"),
+                               KEEPFILTERS('Справочник кабинеты'[Кабинет] = BLANK())),
+    "Revenue", CALCULATE([Оборот факт API, руб], KEEPFILTERS(__retail)),
+    "Cost", CALCULATE([Себестоимость факт API, руб], KEEPFILTERS(__retail)),
+    "GP", CALCULATE([Прибыль валовая факт API, руб], KEEPFILTERS(__retail)),
+    "GPCheck", VAR P = CALCULATE([Прибыль валовая факт API, руб], KEEPFILTERS(__retail))
+               VAR RecordedGP = CALCULATE(SUM('Продажи'[profit_amount]), KEEPFILTERS('Продажи'[order_type] = "Учтенный"), KEEPFILTERS(__retail))
                RETURN IF(NOT(ISBLANK(P) || ISBLANK(RecordedGP)), P - RecordedGP),
     "RevenuePlan", [Оборот план, руб],
     "GPPlan", [Прибыль валовая план, руб],
-    "RevenueRatio", [Оборот ВП, %],
-    "GPRatio", [Прибыль валовая ВП, %]
+    "RevenueRatio", DIVIDE(CALCULATE([Оборот факт API, руб], KEEPFILTERS(__retail)), [Оборот план, руб]),
+    "GPRatio", DIVIDE(CALCULATE([Прибыль валовая факт API, руб], KEEPFILTERS(__retail)), [Прибыль валовая план, руб])
 )
 
 // Q3. Только кабинет, без бренда и товара: обе меры плана должны быть BLANK при наличии факта.
@@ -61,6 +71,12 @@ TOPN(
         TREATAS({"CL"}, 'Справочник кабинеты'[Канал]),
         TREATAS({"WB"}, 'Справочник кабинеты'[Маркетплейс]),
         TREATAS({"DBS"}, 'Справочник кабинеты'[Схема работы]),
+        FILTER(
+            VALUES('Справочник кабинеты'[Кабинет]),
+            VAR __name = SUBSTITUTE(SUBSTITUTE('Справочник кабинеты'[Кабинет], UNICHAR(9), " "), UNICHAR(10), " ")
+            VAR __label = UPPER(TRIM(SUBSTITUTE(SUBSTITUTE(__name, UNICHAR(13), " "), UNICHAR(160), " ")))
+            RETURN LEFT(__label, 3) <> "B2B" && RIGHT(__label, 3) <> "B2B"
+        ),
         DATESBETWEEN('Календарь'[Дата], M, D),
         "Revenue", [Оборот факт API, руб],
         "GP", [Прибыль валовая факт API, руб],
@@ -78,6 +94,12 @@ TOPN(
 EVALUATE
 VAR D = DATE(2026, 6, 14)
 VAR M = DATE(YEAR(D), MONTH(D), 1)
+VAR __retail = FILTER(
+    VALUES('Справочник кабинеты'[Кабинет]),
+    VAR __name = SUBSTITUTE(SUBSTITUTE('Справочник кабинеты'[Кабинет], UNICHAR(9), " "), UNICHAR(10), " ")
+    VAR __label = UPPER(TRIM(SUBSTITUTE(SUBSTITUTE(__name, UNICHAR(13), " "), UNICHAR(160), " ")))
+    RETURN LEFT(__label, 3) <> "B2B" && RIGHT(__label, 3) <> "B2B"
+)
 RETURN
 SUMMARIZECOLUMNS(
     'Календарь'[Дата],
@@ -90,8 +112,10 @@ SUMMARIZECOLUMNS(
     TREATAS({"DBS"}, 'Справочник кабинеты'[Схема работы]),
     TREATAS({"<ПЛАН код>"}, 'Справочник товар'[ПЛАН код]),
     DATESBETWEEN('Календарь'[Дата], M, D),
-    "Revenue", [Оборот факт API, руб],
-    "GP", [Прибыль валовая факт API, руб],
+    "UnmappedSales", CALCULATE(COUNTROWS('Продажи'), KEEPFILTERS('Продажи'[order_type] = "Учтенный"),
+                               KEEPFILTERS('Справочник кабинеты'[Кабинет] = BLANK())),
+    "Revenue", CALCULATE([Оборот факт API, руб], KEEPFILTERS(__retail)),
+    "GP", CALCULATE([Прибыль валовая факт API, руб], KEEPFILTERS(__retail)),
     "RevenuePlan", [Оборот план, руб],
     "GPPlan", [Прибыль валовая план, руб],
     "PlanRows", COUNTROWS('План продажи МП')
@@ -115,6 +139,15 @@ SUMMARIZECOLUMNS(
     TREATAS({"CL"}, 'Справочник кабинеты'[Канал]),
     TREATAS({"YD"}, 'Справочник кабинеты'[Маркетплейс]),
     TREATAS({"DBS"}, 'Справочник кабинеты'[Схема работы]),
+    FILTER(
+        VALUES('Справочник кабинеты'[Кабинет]),
+        VAR __name = SUBSTITUTE(SUBSTITUTE('Справочник кабинеты'[Кабинет], UNICHAR(9), " "), UNICHAR(10), " ")
+        VAR __label = UPPER(TRIM(SUBSTITUTE(SUBSTITUTE(__name, UNICHAR(13), " "), UNICHAR(160), " ")))
+        RETURN LEFT(__label, 3) <> "B2B" && RIGHT(__label, 3) <> "B2B"
+    ),
+    "UnmappedSales", CALCULATE(COUNTROWS('Продажи'), DATESBETWEEN('Календарь'[Дата], D - 13, D),
+                               KEEPFILTERS('Продажи'[order_type] = "Учтенный"),
+                               KEEPFILTERS('Справочник кабинеты'[Кабинет] = BLANK())),
     "Revenue0", CALCULATE([Оборот факт API, руб], BaseWeek),
     "Cost0", CALCULATE([Себестоимость факт API, руб], BaseWeek),
     "GP0", CALCULATE([Прибыль валовая факт API, руб], BaseWeek),
@@ -130,6 +163,7 @@ SUMMARIZECOLUMNS(
 )
 
 // Q6a. Контрольный итог одного кабинета CL / YD / DBS за две недели.
+// Для Q6a и Q6b не допускаются пустое имя или B2B в начале/конце названия по MP-01.
 // В обоих блоках Q6 замени <Кабинет> точным значением из задания. Запускай блоки отдельно.
 // ROW возвращает строку даже при пустом срезе. Проверь четыре поля отбора и обе недели.
 // GP-01: оборот и ВП — прямые меры. Себестоимость оценочная, не используется для вычисления ВП.

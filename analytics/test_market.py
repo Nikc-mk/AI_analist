@@ -24,7 +24,8 @@ def fixture(end_date=date(2026, 12, 20)):
             record.update(SchemeBlank=0, CabinetBlank=0)
         rows.append([record.get(c) for c in COLUMNS])
 
-    for scheme, cabinet in [("DBS", "cab-a"), ("DBS", "cab-b"), ("FBS", "cab-c"), ("FBS", "cab-d")]:
+    roster = [("C&C", "cab-a"), ("DBS", "cab-b"), ("FBS", "cab-c"), ("express", "cab-d")]
+    for scheme, cabinet in roster:
         add("scope", **{"Схема работы": scheme, "Кабинет": cabinet})
     for w in (0, 1):
         end = end_date - timedelta(days=7*(1-w))
@@ -38,9 +39,10 @@ def fixture(end_date=date(2026, 12, 20)):
             d = end - timedelta(days=i)
             add("day", d, Revenue=rev-20, GP=gp-5, Qty=qty-1, Cost=cost-10, Created=orders,
                 FactRows=2, CompleteRows=2, FunnelRows=1, CreatedRows=1,
-                **{"Схема работы": "DBS", "Кабинет": "cab-a"})
+                **{"Схема работы": "C&C", "Кабинет": "cab-a"})
+            scheme, cabinet = roster[(i+1) % 3 + 1]
             add("day", d, Revenue=20, GP=5, Qty=1, Cost=10, FactRows=1, CompleteRows=1,
-                **{"Схема работы": "FBS", "Кабинет": "cab-c"})
+                **{"Схема работы": scheme, "Кабинет": cabinet})
             for key, r, g in [("A", rev-40, 8 if w else 20), ("B", 25, 20 if w else 5),
                               ("new" if w else None, 15, 5)]:
                 add("macro", d, **{"МАКРО код": key}, Revenue=r, GP=g, RawRevenue=r, RawGP=g, FactRows=1)
@@ -75,7 +77,7 @@ class Market(unittest.TestCase):
         self.assertTrue(result["version_checked"])
         self.assertEqual(result["periods"], [["2026-12-07", "2026-12-13"], ["2026-12-14", "2026-12-20"]])
         self.assertEqual(result["scope"]["cabinet_count"], 4)
-        self.assertEqual(result["scope"]["schemes"], ["DBS", "FBS"])
+        self.assertEqual(result["scope"]["schemes"], ["C&C", "DBS", "express", "FBS"])
         t = result["totals"]
         self.assertEqual(t["revenue"], [700, 1050])
         self.assertEqual(t["created_revenue"], [875, 1050])
@@ -98,6 +100,48 @@ class Market(unittest.TestCase):
         self.assertEqual(result["macro"]["share"], 1)
         self.assertEqual(result["macro"]["selected"], 2)
 
+    def test_unassigned_roster_without_activity_does_not_change_any_total(self):
+        data = fixture()
+        for r in rows(data, "scope"):
+            blank = r.copy()
+            update(blank, Кабинет=None, CabinetBlank=1)
+            data["rows"].append(blank)
+            data["row_count"] += 1
+        data["rows"].reverse()
+        result = self.run_case(data)
+        self.assertEqual(result["status"], "PRELIMINARY", result)
+        self.assertEqual(result["row_counts"]["scope"], 8)
+        scope = result["scope"]
+        self.assertEqual((scope["cabinet_count"], scope["blank_cabinet_groups"]), (4, 4))
+        self.assertEqual(scope["sales_cabinets_by_scheme"], {s:[1,1] for s in ("C&C","DBS","express","FBS")})
+        self.assertEqual(scope["created_cabinets_by_scheme"], {"C&C":[1,1],"DBS":[0,0],"express":[0,0],"FBS":[0,0]})
+        self.assertEqual(scope["funnel_cabinets_by_scheme"], scope["created_cabinets_by_scheme"])
+        self.assertEqual(result["totals"]["buyout_pct"], [80,100])
+        self.assertEqual(result["macro"], self.run_case()["macro"])
+        blank = rows(data, "scope", Кабинет=None)[0]
+        update(blank, GP=0)
+        self.assert_blocked(data)
+        update(blank, GP=None)
+        data["rows"].append(blank.copy())
+        data["row_count"] += 1
+        self.assert_blocked(data)
+
+    def test_blank_or_b2b_cannot_enter_activity_even_when_numbers_match(self):
+        for name, flag, issue in [(None, 1, "dax_blank"), ("B2B-private", 0, "b2b"),
+                                  ("private_b2b", 0, "b2b")]:
+            for kind in ("scope", "day"):
+                data = fixture()
+                update(rows(data, kind)[0], Кабинет=name, CabinetBlank=flag)
+                result = self.run_case(data)
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertEqual(result["scope_checks"][kind]["cabinet_errors"], {issue:1})
+                self.assertFalse({"totals", "macro", "rules"} & result.keys())
+                self.assertNotIn("private", json.dumps(result))
+        data = fixture()
+        for row in rows(data, "day", Кабинет="cab-a") + rows(data, "scope", Кабинет="cab-a"):
+            update(row, Кабинет="X-B2B-Y")
+        self.assertEqual(self.run_case(data)["status"], "PRELIMINARY")
+
     def test_six_markets_keep_their_own_matrix_and_one_statement(self):
         from .scope import MATRIX
         self.assertEqual(len(MATRIX), 6)
@@ -108,9 +152,6 @@ class Market(unittest.TestCase):
                     r[1:3] = [c, m]
                     if r[4]:
                         r[3] = choices["abcd".index(r[4][-1]) % len(choices)]
-                for i, r in enumerate(rows(data, "day", Кабинет="cab-c")):
-                    j = 1 + (i % 7) % 3
-                    r[3:5] = [choices[j % len(choices)], "cab-" + "abcd"[j]]
                 data["rows"].reverse()
                 result = self.run_case(data, channel=c, market=m)
                 self.assertEqual(result["status"], "PRELIMINARY", result)
@@ -123,7 +164,11 @@ class Market(unittest.TestCase):
                 self.assertEqual(q.count("EVALUATE"), 1)
                 self.assertIn(f"""TREATAS({{"{c}"}}, 'Справочник кабинеты'[Канал])""", q)
                 self.assertIn(f"""TREATAS({{"{m}"}}, 'Справочник кабинеты'[Маркетплейс])""", q)
-                self.assertEqual({s for s in ("FBO", "FBP", "FBS", "DBS") if f'"{s}"' in q}, set(choices))
+                self.assertEqual({s for s in ("C&C", "express", "FBO", "FBP", "FBS", "DBS") if f'"{s}"' in q}, set(choices))
+                self.assertRegex(q, r'LEFT\(__label, 3\) <> "B2B" && RIGHT\(__label, 3\) <> "B2B"')
+                for code in (9,10,13,160):
+                    self.assertIn(f"UNICHAR({code})",q)
+                self.assertEqual(q.count("__CabinetFilter"), 6)  # definition and all five UNION branches
                 for measure in ("Оборот факт API, руб", "Оборот созданный API, руб", "Прибыль валовая факт API, руб",
                                 "Оборот факт API, шт", "Выкупаемость факт API, %", "Наценка API, %", "Средняя цена"):
                     self.assertIn(f"[{measure}]", q)
@@ -234,7 +279,7 @@ class Market(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(result["row_counts"], dict(scope=0, total=2, day=0, macro=0))
         checks = result["scope_checks"]
-        self.assertEqual(checks["scope"], dict(rows_scanned=4, schemes=["DBS", "FBS"], cabinets=3,
+        self.assertEqual(checks["scope"], dict(rows_scanned=4, schemes=["C&C","DBS","FBS","express"], cabinets=3,
                          scheme_errors={}, cabinet_errors={"dax_blank": 1}))
         self.assertEqual(checks["day"]["scheme_errors"], {"outside_matrix": 1, "wire_null": 1})
         self.assertEqual(checks["day"]["cabinet_errors"], {"edge_space": 1})
@@ -438,13 +483,13 @@ class Market(unittest.TestCase):
 
     def test_only_order_cabinet_keeps_created_turnover_without_adding_sales(self):
         data = fixture()
-        for row in rows(data, "day", Кабинет="cab-a"):
-            other = row.copy()
-            update(other, Кабинет="cab-b", FactRows=None, CompleteRows=None, Revenue=None,
-                   Qty=None, GP=None, Cost=None)
-            update(row, Created=None, FunnelRows=None, CreatedRows=None)
-            data["rows"].append(other)
-            data["row_count"] += 1
+        # On this day cab-a has orders only, cab-b has sales, and cab-c keeps its own sales.
+        row = rows(data, "day", Кабинет="cab-a")[0]
+        other = row.copy()
+        update(other, **{"Схема работы":"DBS", "Кабинет":"cab-b"}, Created=None, FunnelRows=None, CreatedRows=None)
+        update(row, FactRows=None, CompleteRows=None, Revenue=None, Qty=None, GP=None, Cost=None)
+        data["rows"].append(other)
+        data["row_count"] += 1
         self.assertEqual(self.run_case(data)["totals"]["buyout_pct"], [80, 100])
 
     def test_default_does_not_report_any_monetary_field(self):
@@ -475,16 +520,15 @@ class Market(unittest.TestCase):
 
     def test_orders_do_not_establish_that_a_scheme_has_sales(self):
         data = fixture()
-        for r in rows(data, "day", Кабинет="cab-c"):
-            update(r, **{"Схема работы": "DBS", "Кабинет": "cab-b"})
-        for r in rows(data, "day", Кабинет="cab-a"):
+        for r in rows(data, "day", Кабинет="cab-a")[:7]:
             other = r.copy()
-            update(other, **{"Схема работы": "FBS", "Кабинет": "cab-c"}, FactRows=None, CompleteRows=None,
-                   Revenue=None, GP=None, Cost=None, Qty=None)
-            update(r, Created=None, FunnelRows=None, CreatedRows=None)
+            secondary = rows(data, "day", DayKey=r[5])[1]
+            other[3:5] = ["DBS","cab-b"] if secondary[3] != "DBS" else ["FBS","cab-c"]
+            update(other, Created=None, FunnelRows=None, CreatedRows=None)
+            update(r, FactRows=None, CompleteRows=None, Revenue=None, GP=None, Cost=None, Qty=None)
             data["rows"].append(other)
             data["row_count"] += 1
-        self.assert_blocked(data)
+        self.assertIn("продаж по схеме",self.run_case(data)["reason"])
 
     def test_central_created_turnover_cannot_be_split_across_cl_yd_cabinets(self):
         data = fixture()
@@ -492,6 +536,24 @@ class Market(unittest.TestCase):
         update(rows(data, "day", Кабинет="cab-c")[0], Created=20, FunnelRows=1, CreatedRows=1)
         update(rows(data, "total")[0], FunnelRows=8, CreatedRows=8)
         self.assert_blocked(data)
+
+    def test_cl_other_markets_check_one_created_scheme_not_one_cabinet(self):
+        for market in ("OZON", "WB"):
+            data = fixture()
+            for r in data["rows"]:
+                r[2] = market
+                if r[4] in ("cab-c", "cab-d"):
+                    r[3] = "C&C"
+            update(rows(data, "day", Кабинет="cab-a")[0], Created=105)
+            update(rows(data, "day", Кабинет="cab-c")[0], Created=20, FunnelRows=1, CreatedRows=1)
+            update(rows(data, "total")[0], FunnelRows=8, CreatedRows=8)
+            result = self.run_case(data, market=market)
+            self.assertEqual(result["status"], "PRELIMINARY", result)
+            self.assertEqual(result["scope"]["created_cabinets_by_scheme"], {"C&C":[2,1], "DBS":[0,0]})
+            self.assertEqual(result["totals"]["buyout_pct"], [80,100])
+            for r in rows(data, "scope", Кабинет="cab-c") + rows(data, "day", Кабинет="cab-c"):
+                r[3] = "DBS"
+            self.assert_blocked(data, market=market)
 
     def test_opposite_cent_errors_must_not_accumulate_within_macros(self):
         for field in ("GP", "Revenue"):

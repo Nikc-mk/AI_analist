@@ -3,7 +3,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 import re
 
-from .scope import valid_name
+from .scope import retail_cabinet, valid_name
 
 
 SCOPE = {"channel": "CL", "market": "YD", "scheme": "DBS"}
@@ -25,7 +25,7 @@ def parameters(request):
     optional = {"inspect_macros", "inspect_items", "output_mode", "item_offset"}
     if not isinstance(request, dict) or not required <= request.keys() <= required | optional:
         raise ValueError
-    if any(request[k] != v for k, v in SCOPE.items()) or not valid_name(request["cabinet"]):
+    if any(request[k] != v for k, v in SCOPE.items()) or not retail_cabinet(request["cabinet"]):
         raise ValueError
     if request.get("output_mode", "full") not in ("full", "percent_only"):
         raise ValueError

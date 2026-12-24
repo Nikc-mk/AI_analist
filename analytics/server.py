@@ -15,10 +15,10 @@ from mcp.server.fastmcp import FastMCP
 
 if __package__:
     from . import p1
-    from .scope import Channel, Market, Scheme, allowed_schemes, check_version
+    from .scope import RETAIL_FILTER, Channel, Market, Scheme, allowed_schemes, check_version, retail_cabinet
 else:
     import p1
-    from scope import Channel, Market, Scheme, allowed_schemes, check_version
+    from scope import RETAIL_FILTER, Channel, Market, Scheme, allowed_schemes, check_version, retail_cabinet
 
 HERE = Path(__file__).resolve().parent
 FIELDS = {"rev":"Оборот факт API, руб", "cost":"Себестоимость факт API, руб",
@@ -39,7 +39,7 @@ def daily_keys(filters, plan):
 
 
 def validate_filters(filters, plan):
-    schemes = allowed_schemes(filters.get("channel"),filters.get("market"),filters.get("scheme",""))
+    schemes = allowed_schemes(filters.get("channel"),filters.get("market"),filters.get("scheme",""),plan=plan)
     for k,v in filters.items():
         if k not in DIMS:
             raise ValueError("Некорректный фильтр")
@@ -48,6 +48,8 @@ def validate_filters(filters, plan):
         if plan and k not in PLAN_KEYS:
             raise ValueError("Отдельного плана для кабинета, бренда или товара нет. "
                              "План задан на день по каналу, маркетплейсу, схеме работы и ПЛАН коду.")
+        if k=="cabinet" and not retail_cabinet(v):
+            raise ValueError("Проверьте название кабинета. Кабинеты B2B исключены.")
         if not v.strip() or len(v)>150 or any(ord(ch)<32 for ch in v):
             raise ValueError("Некорректный фильтр")
     return schemes
@@ -66,9 +68,9 @@ def detail_signals(filters):
     return SIGNALS
 
 
-def dax(start, end, filters, plan, split=False, signals=False):
+def dax(start, end, filters, plan, split=False, signals=False, *, plan_scope=False):
     """All identifiers are fixed; only typed dates and escaped string literals vary."""
-    schemes = validate_filters(filters,plan)
+    schemes = validate_filters(filters,plan or plan_scope)
     def day(d):
         return f"DATE({d.year},{d.month},{d.day})"
     if split and (plan or not filters.get("category")):
@@ -80,10 +82,25 @@ def dax(start, end, filters, plan, split=False, signals=False):
     for k,v in filters.items():
         if v and k!="scheme":
             args.append('TREATAS({"'+v.replace('"','""')+'"},'+DIMS[k]+')')
-    fields = FIELDS | (PLAN if plan else {})
-    if split and signals:
+    # A cabinet filter on the entire query hides plan measures. Apply it only
+    # to the sales expressions in MTD. An explicit cabinet is already vetted.
+    if not plan and not filters.get("cabinet"):
+        args.append(RETAIL_FILTER)
+    fields = FIELDS.copy()
+    # CL funnel metrics describe the market, not the individual P1 offer.
+    if split and signals and not (plan_scope and filters["channel"]=="CL"):
         fields.update(detail_signals(filters))
-    args.extend(f'"{alias}", [{measure}]' for alias,measure in fields.items())
+    for alias,measure in fields.items():
+        value = f"[{measure}]"
+        if plan:
+            value = f"CALCULATE({value}, KEEPFILTERS({RETAIL_FILTER}))"
+        args.append(f'"{alias}", {value}')
+    if not split:
+        args.append('''"UnmappedSales", CALCULATE(COUNTROWS('Продажи'),
+    KEEPFILTERS('Продажи'[order_type] = "Учтенный"),
+    KEEPFILTERS('Справочник кабинеты'[Кабинет] = BLANK()))''')
+    if plan:
+        args.extend(f'"{alias}", [{measure}]' for alias,measure in PLAN.items())
     return "EVALUATE SUMMARIZECOLUMNS(\n"+",\n".join(args)+f"\n) ORDER BY {DAY}"
 
 
@@ -101,15 +118,15 @@ async def fetch(params, query, limit):
         return json.loads(data) if isinstance(data,str) else data
 
 
-def daily_rows(payload, start, end, filters, plan=False):
-    schemes = validate_filters(filters,plan)
+def daily_rows(payload, start, end, filters, plan=False, *, plan_scope=False):
+    schemes = validate_filters(filters,plan or plan_scope)
     if payload.get("truncated") is not False:
         raise ValueError("Ответ MCP усечён или полнота неизвестна")
     def name(col):
         return col.split("[")[-1].rstrip("]")
     names = [name(col) for col in payload["columns"]]
     expected = {name(DIMS[k]):k for k in daily_keys(filters,plan)}
-    required = ["Дата",*expected,*FIELDS,*(PLAN if plan else {})]
+    required = ["Дата",*expected,*FIELDS,"UnmappedSales",*(PLAN if plan else {})]
     if len(set(names))!=len(names) or set(names)!=set(required):
         raise ValueError("Схема MCP не совпадает с шаблоном")
     rows = payload["rows"]
@@ -120,6 +137,10 @@ def daily_rows(payload, start, end, filters, plan=False):
     members = set()
     for row in rows:
         values = dict(zip(names,row,strict=True))
+        # COUNTROWS returns BLANK for an empty table.
+        unassigned = values.pop("UnmappedSales")
+        if unassigned is not None and (type(unassigned) is not int or unassigned != 0):
+            raise ValueError("Проверьте привязку кабинетов в учтённых продажах")
         dims = {}
         for key,k in expected.items():
             value = values.pop(key)
@@ -246,7 +267,7 @@ def report(data,start,end,filters,plan,stats,include_factors=False):
 class SSASAdapter:
     source = "SSAS"
 
-    async def daily(self, start, end, filters, plan, split=False):
+    async def daily(self, start, end, filters, plan, split=False, *, plan_scope=False):
         path = HERE/"ssas.local.json"
         if not path.is_file():
             raise ValueError("Нет данных: SSAS не настроен")
@@ -256,7 +277,7 @@ class SSASAdapter:
         allowed_plans = cfg.get("validated_plan_channels",[])
         if plan and (not isinstance(allowed_plans,list) or filters["channel"] not in allowed_plans):
             raise ValueError("Нет данных: план по выбранному каналу не подтверждён")
-        query = dax(start,end,filters,plan,split,cfg.get("signals_validated") is True)
+        query = dax(start,end,filters,plan,split,cfg.get("signals_validated") is True,plan_scope=plan_scope)
         limit = 20000 if split or plan else 4*((end-start).days+1)
         env = {"SSAS_SERVER":cfg["server"],"SSAS_CATALOG":cfg["catalog"],
                "SSAS_ROW_LIMIT":str(limit),"SSAS_QUERY_TIMEOUT":"60","PYTHONUTF8":"1"}
@@ -295,6 +316,10 @@ def matched_offers(payload, filters, controls):
             or len(set(names)) != len(names) or not fixed.issubset(names)
             or extra not in (set(),signals,signals|{"refunds"})):
         raise ValueError("Неполная или неожиданная детализация")
+    # Even if the adapter returned centralized signals, do not attribute them
+    # to the reporting cabinet or replace other cabinets' missing values by 0.
+    central = extra.intersection(SIGNALS) if filters["channel"]=="CL" else set()
+    extra -= central
     days = {d:i for i,d in enumerate(sorted(set(controls["day"])))}
     checks = {(r["day"],r["scheme"]):{k:Decimal(str(r[k])) for k in FIELDS} for r in controls.to_dicts()}
     offers = {}
@@ -309,10 +334,13 @@ def matched_offers(payload, filters, controls):
             raise ValueError("Схема работы или дата вне контрольного среза")
         day = days[d]
         item,cab = r[dim["item"]],r[dim["cabinet"]]
-        if not item or not cab or (day,scheme,item,cab) in seen:
+        if not retail_cabinet(cab):
+            raise ValueError("Кабинет не определён или вне среза")
+        if not item or (day,scheme,item,cab) in seen:
             raise ValueError("Дубликат или пропуск в детализации")
         seen.add((day,scheme,item,cab))
-        if any(type(r[k]) not in (int,float) or not math.isfinite(r[k]) for k in (*FIELDS,*extra)):
+        if any(type(r[k]) not in (int,float) or not math.isfinite(r[k]) for k in (*FIELDS,*extra,*central)
+               if k not in central or r[k] is not None):
             raise ValueError("BLANK в детализации")
         entry = offers.setdefault((scheme,item,cab),dict(key=f"{scheme} / {item} / {cab}",sku=item,cab=cab,
             channel=filters["channel"],market=filters["market"],scheme=scheme,**{k:[Decimal(0),Decimal(0)] for k in FIELDS}))
@@ -355,8 +383,8 @@ class Analytics(FastMCP):
             raise ValueError("Неизвестный параметр analytics_investigate")
         return await super().call_tool(name, arguments)
 
-    async def read_checked(self, *args, versions=None):
-        data, confirmed = await self.adapter.daily(*args)
+    async def read_checked(self, *args, versions=None, plan_scope=False):
+        data, confirmed = await self.adapter.daily(*args,plan_scope=plan_scope)
         source = self.adapter_class.source
         if (self.adapter.source!=source or data.get("source",source)!=source or
                 data.get("environment",self.environment)!=self.environment):
@@ -373,13 +401,13 @@ class Analytics(FastMCP):
         offset = timedelta(days=364)
         versions = set()
         plan,_ = await self.read_checked(first,end,filters,True,versions=versions)
-        data,confirmed = await self.read_checked(start,end,filters,False,versions=versions)
-        history,_ = await self.read_checked(start-offset,end-offset,filters,False,versions=versions)
-        split,validated = await self.read_checked(start,end,filters,False,True,versions=versions)
-        controls = daily_rows(data,start,end,filters)
+        data,confirmed = await self.read_checked(start,end,filters,False,versions=versions,plan_scope=True)
+        history,_ = await self.read_checked(start-offset,end-offset,filters,False,versions=versions,plan_scope=True)
+        split,validated = await self.read_checked(start,end,filters,False,True,versions=versions,plan_scope=True)
+        controls = daily_rows(data,start,end,filters,plan_scope=True)
         current = rollup(controls)
         weekly = summary(current)
-        prior = daily_rows(history,start-offset,end-offset,filters)
+        prior = daily_rows(history,start-offset,end-offset,filters,plan_scope=True)
         if set(prior["scheme"])!=set(controls["scheme"]):
             raise ValueError("Разный охват схем работы в текущем и прошлом году")
         year = summary(rollup(prior))
@@ -405,6 +433,8 @@ class Analytics(FastMCP):
             raise ValueError("Знак динамики P1 расходится с недельным контролем")
         result["priority"] = p1.priority(result)
         result["limits"] = ["Недоступные признаки: "+", ".join(result["unavailable"])]
+        if filters["channel"]=="CL":
+            result["limits"].append("Только схемы план-факта. Воронку и рекламу нельзя приписывать кабинету CL.")
         if None in versions:
             result["limits"].append("SALES-01: общая версия данных не подтверждена. История продаж API пересчитывается.")
         if "stock" not in detail_signals(filters):
@@ -428,7 +458,9 @@ class Analytics(FastMCP):
     async def investigate(self, end_date:str, market:Market, channel:Channel, category:str="", brand:str="", item:str="",
                           cabinet:str="", mode:Literal["weekly","trend","mtd","p1"]="weekly", scheme:Scheme="") -> dict:
         """One channel per call: CL or ЕКОМ (Cyrillic). Never combine channels.
-        CL: OZON/WB DBS; YD DBS,FBS. ЕКОМ: OZON FBO,FBP,FBS; WB FBO,FBP; YD DBS,FBO,FBP,FBS.
+        Exclude cabinet names starting or ending with B2B in both channels.
+        CL sales: OZON/WB C&C,DBS; YD C&C,DBS,express,FBS. For mtd and p1 omit C&C and express.
+        ЕКОМ: OZON FBO,FBP,FBS; WB FBO,FBP; YD DBS,FBO,FBP,FBS.
         scheme=Схема работы; omit for all allowed schemes in this channel and market.
         Confirmed closed date YYYY-MM-DD. category=ПЛАН код, item=Товар_Но.
         weekly: two weeks; trend: 84 days. mtd sums daily plans by channel × market × scheme × ПЛАН код

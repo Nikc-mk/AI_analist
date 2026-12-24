@@ -18,11 +18,12 @@ END = date(2026,6,14)
 SCOPE = dict(channel="CL",market="WB",category="P4")
 FACT_COLUMNS = ["Календарь[Дата]","Справочник кабинеты[Канал]","[rev]","[cost]","[gp]","[qty]",
                 "Справочник кабинеты[Маркетплейс]","Справочник товар[ПЛАН код]","Справочник кабинеты[Схема работы]"]
+DAILY_COLUMNS = FACT_COLUMNS + ["[UnmappedSales]"]
 
 
 def fixture():
-    return {"columns":[*FACT_COLUMNS,"[plan_gp]","[plan_rev]"],
-            "rows":[[(START+timedelta(days=i)).isoformat()+"T00:00:00","CL",100,70,30,1,"WB","P4","DBS",40,100]
+    return {"columns":[*DAILY_COLUMNS,"[plan_gp]","[plan_rev]"],
+            "rows":[[(START+timedelta(days=i)).isoformat()+"T00:00:00","CL",100,70,30,1,"WB","P4","DBS",None,40,100]
                     for i in range(14)],"row_count":14,"truncated":False}
 
 
@@ -35,7 +36,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             for plan in (False,True):
                 query = server.dax(START,END,dict(market="WB",channel=channel),plan)
                 self.assertIn(f"""TREATAS({{"{channel}"}},'Справочник кабинеты'[Канал])""",query)
-                choices = '"DBS"' if channel=="CL" else '"FBO","FBP"'
+                choices = ('"DBS"' if plan else '"C&C","DBS"') if channel=="CL" else '"FBO","FBP"'
                 self.assertIn(f"""TREATAS({{{choices}}},'Справочник кабинеты'[Схема работы])""",query)
         for args in ({},{"channel":"OTHER"},{"channel":"ECOM"},{"channel":"CL","brand":"X"}):
             with self.assertRaises(ValueError):
@@ -54,7 +55,8 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                        lambda x:x["rows"][0].__setitem__(7,"P5"),
                        lambda x:x["rows"][0].__setitem__(8,None),
                        lambda x:x["rows"][0].__setitem__(8,"FBO"),
-                       lambda x:x["rows"][0].__setitem__(9,None),
+                       lambda x:x["rows"][0].__setitem__(9,1),
+                       lambda x:x["rows"][0].__setitem__(11,None),
                        lambda x:x["rows"][0].__setitem__(10,None),
                        lambda x:x["rows"].pop()]:
             data = fixture()
@@ -62,14 +64,42 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 server.table(data,START,END,SCOPE,True)
 
+    async def test_b2b_and_sales_only_schemes_do_not_change_plans(self):
+        prod = server.Analytics("PROD")
+        for channel in ("CL","ЕКОМ"):
+            for name in ("b2B-cab","cab_B2B","B2B"):
+                with patch.object(prod.adapter,"daily") as read:
+                    with self.assertRaises(ValueError):
+                        await prod.investigate(str(END),"YD",channel,cabinet=name)
+                    read.assert_not_awaited()
+            for plan in (True,False):
+                q = server.dax(START,END,dict(channel=channel,market="YD"),plan)
+                self.assertIn('"B2B"',q)
+                self.assertIn("LEFT(",q)
+                self.assertIn("RIGHT(",q)
+                if plan:
+                    self.assertIn('"plan_gp", [Прибыль валовая план, руб]',q)
+                    self.assertIn('"plan_rev", [Оборот план, руб]',q)
+                    self.assertNotIn("Кабинет",q.split('"rev",')[0])
+        for mode in ("p1","mtd"):
+            with patch.object(prod.adapter,"daily") as read:
+                with self.assertRaises(ValueError):
+                    await prod.investigate(str(END),"YD","CL",category="P4",scheme="express",mode=mode)
+                read.assert_not_awaited()
+
     async def test_matrix(self):
         prod = server.Analytics("PROD")
         matrix = {("CL","OZON"):{"DBS"}, ("CL","WB"):{"DBS"}, ("CL","YD"):{"DBS","FBS"},
                   ("ЕКОМ","OZON"):{"FBO","FBP","FBS"}, ("ЕКОМ","WB"):{"FBO","FBP"},
                   ("ЕКОМ","YD"):{"DBS","FBO","FBP","FBS"}}
         for (channel,market),allowed in matrix.items():
-            for scheme in ("DBS","FBO","FBP","FBS"):
+            for scheme in ("DBS","FBO","FBP","FBS","C&C","express"):
                 scope = dict(market=market,channel=channel,scheme=scheme)
+                if channel=="CL" and (scheme=="C&C" or (market=="YD" and scheme=="express")):
+                    self.assertIn(f'TREATAS({{"{scheme}"}}',server.dax(START,END,scope,False))
+                    with self.assertRaises(ValueError):
+                        server.dax(START,END,scope,True)
+                    continue
                 if scheme not in allowed:
                     with patch.object(prod.adapter,"daily") as read:
                         for mode in ("weekly","trend","mtd","p1"):
@@ -80,6 +110,42 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                 for plan in (False,True):
                     query = server.dax(START,END,scope,plan)
                     self.assertIn(f"""TREATAS({{"{scheme}"}},'Справочник кабинеты'[Схема работы])""",query)
+
+    def test_p1_direct_plan_requires_a_known_retail_cabinet_and_planned_scheme(self):
+        plan = server.p1.plan_bridge(6,10,8,16)
+        offer = dict(key="A",sku="T",channel="CL",market="YD",scheme="DBS",cab="A",
+                     rev=[5,5],gp=[3,3],cost=[2,2])
+        for channel, market, schemes in [
+                ("CL","OZON",("DBS",)), ("CL","WB",("DBS",)), ("CL","YD",("DBS","FBS")),
+                ("ЕКОМ","OZON",("FBO","FBP","FBS")), ("ЕКОМ","WB",("FBO","FBP")),
+                ("ЕКОМ","YD",("DBS","FBO","FBP","FBS"))]:
+            for scheme in schemes:
+                row = offer | dict(channel=channel,market=market,scheme=scheme)
+                self.assertEqual(server.p1.financial(channel,[3,3],[row],plan)["plan"]["gp"]["gap"],2)
+        for market,scheme in (("OZON","C&C"),("WB","C&C"),("YD","C&C"),("YD","express")):
+            row = offer | dict(market=market,scheme=scheme)
+            with self.assertRaises(ValueError):
+                server.p1.financial("CL",[3,3],[row],plan)
+        for row in [offer | {"cab":"B2B-A"}, {k:v for k,v in offer.items() if k!="cab"}]:
+            with self.assertRaises(ValueError):
+                server.p1.financial("CL",[3,3],[row],plan)
+
+    def test_cl_p1_does_not_assign_central_signals_to_an_offer(self):
+        f = dict(channel="CL",market="YD",category="P4")
+        data = fixture()
+        sales = [[r[0],"CL",*r[2:6],"YD","P4",s] for r in data["rows"] for s in ("DBS","FBS")]
+        controls = server.daily_rows(data|dict(columns=DAILY_COLUMNS,rows=[r+[None] for r in sales],
+                                                row_count=len(sales)),START,END,f,plan_scope=True)
+        detail = data|dict(columns=FACT_COLUMNS+["[Товар_Но]","[Кабинет]",*server.SIGNALS],
+                           rows=[r+["T",r[8]+"-A"]+([10,5,3,2,1] if r[8]=="DBS" else [None]*5)
+                                 for r in sales],row_count=len(sales))
+        offers = server.matched_offers(detail,f,controls)
+        result = server.p1.financial("CL",[420,420],offers)
+        self.assertTrue(set(server.SIGNALS)<=set(result["unavailable"]))
+        self.assertNotIn("[Воронка показы]",server.dax(START,END,f,False,True,True,plan_scope=True))
+        detail["rows"][0][4] = None
+        with self.assertRaises(ValueError):
+            server.matched_offers(detail,f,controls)
 
     def test_partial_scheme_or_code_is_not_a_complete_total(self):
         data = fixture()
@@ -117,9 +183,15 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         for channel, scheme in (("CL","DBS"),("ЕКОМ","FBO")):
             filters = SCOPE|dict(channel=channel,scheme=scheme)
             rows = [[r[0],channel,*r[2:8],scheme] for r in data["rows"]]
-            controls = server.daily_rows(data|dict(columns=FACT_COLUMNS,rows=rows),START,END,filters)
+            controls = server.daily_rows(data|dict(columns=DAILY_COLUMNS,rows=[r+[None] for r in rows]),START,END,filters)
             columns = FACT_COLUMNS+["[Товар_Но]","[Кабинет]"]+[f"[{k}]" for k in ordinary]
             detail = [r+["T1","Cab",10,5,3,2,1] for r in rows]
+            for name in (None,"B2B-Cab","Cab b2b"):
+                wrong = [r.copy() for r in detail]
+                for r in wrong:
+                    r[10] = name
+                with self.assertRaises(ValueError):
+                    server.matched_offers(data|dict(columns=columns,rows=wrong),filters,controls)
             with_stock = data|dict(columns=columns+["[stock]","[transit]"],rows=[r+[0,1] for r in detail])
             if scheme=="DBS":
                 with self.assertRaises(ValueError):
@@ -144,7 +216,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(read.await_count,2)
 
     async def test_mixed_ecom_sales_reconcile_even_without_version_metadata(self):
-        async def daily(start,end,filters,plan,split=False):
+        async def daily(start,end,filters,plan,split=False,*,plan_scope=False):
             extra = ["[plan_gp]","[plan_rev]"] if plan else ["[Товар_Но]","[Кабинет]"] if split else []
             rows = []
             for i in range((end-start).days+1):
@@ -152,8 +224,8 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                     if plan and scheme=="FBP" and i in revised_days:
                         gp += .01
                     rows.append([str(start+timedelta(days=i)),"ЕКОМ",100,70,gp,1,"WB","P4",scheme]+
-                                ([30,100] if plan else ["T1","Cab"] if split else []))
-            return dict(columns=FACT_COLUMNS+extra,rows=rows,row_count=len(rows),truncated=False), False
+                                 ([None,30,100] if plan else ["T1","Cab"] if split else [None]))
+            return dict(columns=(FACT_COLUMNS if split else DAILY_COLUMNS)+extra,rows=rows,row_count=len(rows),truncated=False), False
 
         service = server.Analytics("PROD")
         args = SCOPE|dict(channel="ЕКОМ",mode="p1")
@@ -201,7 +273,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
 
     async def test_unit_gp_uses_unrounded_totals(self):
         data = fixture()
-        data["columns"] = FACT_COLUMNS
+        data["columns"] = DAILY_COLUMNS
         data["rows"] = [row[:-2] for row in data["rows"]]
         for i,row in enumerate(data["rows"]):
             row[4:6] = [1,1] if i<7 else [11,11]
@@ -213,7 +285,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["factors_rub"],dict(volume=70.04,unit_gp=0,residual=0))
 
     async def test_api_profit_not_implied_by_cost_in_all_production_paths(self):
-        async def daily(start,end,filters,plan,split=False):
+        async def daily(start,end,filters,plan,split=False,*,plan_scope=False):
             extra = ["[plan_gp]","[plan_rev]"] if plan else ["[Товар_Но]","[Кабинет]"] if split else []
             rows = []
             for i in range((end-start).days+1):
@@ -221,8 +293,8 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                 # Revenue and revenue minus cost both rise. GP and GP/unit fall.
                 measures = [120,60,27,2] if (end-day).days<7 else [100,65,33,1]
                 rows.append([str(day),"CL",*measures,"WB","P4","DBS"]+
-                            ([40,140] if plan else ["T1","Cab"] if split else []))
-            return dict(columns=FACT_COLUMNS+extra,rows=rows,row_count=len(rows),truncated=False), True
+                             ([None,40,140] if plan else ["T1","Cab"] if split else [None]))
+            return dict(columns=(FACT_COLUMNS if split else DAILY_COLUMNS)+extra,rows=rows,row_count=len(rows),truncated=False), True
 
         service = server.Analytics("PROD")
         with patch.object(service.adapter,"daily",side_effect=daily):
@@ -259,20 +331,26 @@ class Checks(unittest.IsolatedAsyncioTestCase):
 
     async def test_decline_matches_across_modes(self):
         # GP falls by one ruble per day. Each day of the last week is 7 ₽ below its peer.
-        async def daily(start,end,filters,plan,split=False):
+        async def daily(start,end,filters,plan,split=False,*,plan_scope=False):
+            query = server.dax(start,end,filters,plan,split,plan_scope=plan_scope)
+            self.assertEqual('"C&C"' in query, not (plan or plan_scope))
+            if not split:
+                self.assertIn('"UnmappedSales"',query)
+            statements.append(query)
             extra = ["[plan_gp]","[plan_rev]"] if plan else ["[Товар_Но]","[Кабинет]"] if split else []
             rows = []
             for i in range((end-start).days+1):
                 day = start+timedelta(days=i)
                 gp = 31+(end-day).days
                 row = [str(day),"CL",100+gp,100,gp,1,"WB","P4","DBS"]
-                rows.append(row+([40,140] if plan else ["T1","Тестовый кабинет"] if split else []))
-            return dict(columns=FACT_COLUMNS+extra,rows=rows,row_count=len(rows),truncated=False,
+                rows.append(row+([None,40,140] if plan else ["T1","Тестовый кабинет"] if split else [None]))
+            return dict(columns=(FACT_COLUMNS if split else DAILY_COLUMNS)+extra,rows=rows,row_count=len(rows),truncated=False,
                         data_version="PRIVATE_VERSION"), False
 
         service = server.Analytics("PROD")
         with patch.object(service.adapter,"daily",side_effect=daily):
             for mode in ("weekly","trend","p1"):
+                statements = []
                 result = await service.investigate(str(END),**SCOPE,mode=mode)
                 self.assertEqual((result["environment"],result["source"]),("PROD","SSAS"))
                 self.assertEqual(result["totals"]["delta"]["gp"],-49)
@@ -280,6 +358,10 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                 if mode=="trend":
                     self.assertEqual(result["signals"]["trend_gp_rub_per_day"],-1)
                 if mode=="p1":
+                    self.assertEqual(len(statements),4)
+                    for q in statements:
+                        self.assertNotIn('"C&C"',q)
+                        self.assertIn('"B2B"',q)
                     self.assertTrue(result["version_checked"])
                     self.assertNotIn("PRIVATE_VERSION",str(result))
                     self.assertEqual(result["p1"]["delta"],-49)
@@ -315,7 +397,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             query = fetch.await_args.args[1]
             self.assertIn("""TREATAS({"WB"},'Справочник кабинеты'[Маркетплейс])""",query)
             self.assertIn("""TREATAS({"P4"},'Справочник товар'[ПЛАН код])""",query)
-            self.assertNotIn("[Кабинет]",query)
+            self.assertNotIn("[Кабинет]",query.split('"rev",')[0])
             self.assertIn("""TREATAS({"DBS"},'Справочник кабинеты'[Схема работы])""",query)
             for mismatch in ({"source":"OTHER"},{"environment":"OTHER"}):
                 fetch.return_value = fixture() | mismatch
@@ -335,7 +417,11 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             self.assertIn("channel",tools[0].inputSchema["required"])
             self.assertEqual(props["channel"]["enum"],["CL","ЕКОМ"])
             self.assertEqual(props["market"]["enum"],["OZON","WB","YD"])
-            self.assertEqual(set(props["scheme"]["enum"]),{"","DBS","FBO","FBP","FBS"})
+            self.assertEqual(set(props["scheme"]["enum"]),{"","DBS","FBO","FBP","FBS","C&C","express"})
+            for args in ({"cabinet":"b2b-private"},{"scheme":"express","mode":"mtd"}):
+                reply = await client.call_tool("investigate",dict(end_date=str(END),market="YD",channel="CL",**args))
+                self.assertTrue(reply.isError)
+                self.assertNotIn("private",reply.content[0].text)
 
 
 class ReleaseChecks(unittest.TestCase):

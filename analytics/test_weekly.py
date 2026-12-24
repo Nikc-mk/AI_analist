@@ -80,6 +80,13 @@ class Pilot(unittest.TestCase):
             return data[step]
         return weekly.investigate(request, fetch)
 
+    def test_retail_cabinet_only_before_ssas(self):
+        for name in ("b2b-private", "private B2B", "B2B", "B2Bshop", "shopb2B"):
+            result = self.run_case(fixture(), REQUEST | dict(cabinet=name))
+            self.assertEqual(self.calls, [])
+            self.assertEqual(result["step"], "input")
+            self.assertNotIn("private", str(result))
+
     def test_checked_weekly_bridge(self):
         with patch.object(weekly.p1, "financial", wraps=weekly.p1.financial) as financial:
             r = self.run_case(fixture())

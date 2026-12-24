@@ -5,9 +5,9 @@ from math import ceil, fsum, isfinite
 
 
 if __package__:
-    from .scope import CHANNELS, COMBINATIONS
+    from .scope import CHANNELS, MATRIX, PLAN_MATRIX, retail_cabinet
 else:
-    from scope import CHANNELS, COMBINATIONS
+    from scope import CHANNELS, MATRIX, PLAN_MATRIX, retail_cabinet
 
 TARGET = .80
 API_COST_NOTE = ("GP-01: оборот и ВП — самостоятельные меры факт API. Себестоимость — условная средняя "
@@ -221,10 +221,14 @@ def financial(channel, gp, rows, plan=None, year=None, scheme_plans=None):
     if any(len(pair)!=2 or any(type(x) not in (int,float) or not isfinite(x) for x in pair)
            for pair in (gp,year) if pair is not None):
         raise ValueError("Неполная контрольная пара")
+    matrix = PLAN_MATRIX if plan is not None else MATRIX
     for row in rows:
         if row.get("channel") != channel:
             raise ValueError("Обнаружен другой канал")
-        if ("market" in row or "scheme" in row) and (channel,row.get("market"),row.get("scheme")) not in COMBINATIONS:
+        if ("cab" in row or plan is not None) and not retail_cabinet(row.get("cab")):
+            raise ValueError("Кабинет не определён или вне среза")
+        if ("market" in row or "scheme" in row or plan is not None) and (
+                row.get("scheme") not in matrix.get((channel,row.get("market")),())):
             raise ValueError("Недопустимое сочетание канала, площадки и схемы работы")
         if not {"rev", "cost", "gp"} <= row.keys():
             raise ValueError("Неполные показатели предложения")
