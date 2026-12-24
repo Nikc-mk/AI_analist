@@ -229,16 +229,18 @@ def profiles(pair, macros, full):
 
 def bounded(result):
     """Keep every derived profile. Transmit repeated field names once if needed."""
+    budget = MAX_BYTES - 512  # reserve the single audit entry and source added by the bridge
+
     def size():
         return len(json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
 
-    if size() > MAX_BYTES:
+    if size() > budget:
         macro = result["macro"]
         keys = list(macro["profiles"][0])
         macro["profile_fields"] = keys
         macro["profiles"] = [[p[k] for k in keys] for p in macro["profiles"]]
         result["limits"].append("В каждом профиле МАКРО значения идут в порядке macro.profile_fields.")
-        check(size() <= MAX_BYTES, "Размер сводки всех МАКРО превышает лимит инструмента.")
+        check(size() <= budget, "Размер сводки всех МАКРО превышает лимит инструмента.")
     return result
 
 
@@ -253,7 +255,9 @@ def investigate(request, fetch):
         cards = knowledge.load()
         check(knowledge.index(cards) == (knowledge.ROOT / "INDEX.md").read_text(encoding="utf-8"),
               "Указатель базы знаний устарел")
-        rules = {c.id: c.body for c in knowledge.select(cards, *scope[:2], ["sales", "buyout"])}
+        # Curated prose may contain monetary examples. Only IDs and controlled
+        # status labels belong to the external verification format.
+        rules = {c.id: c.body if full else c.status for c in knowledge.select(cards, *scope[:2], ["sales", "buyout"])}
         required = {"MP-01", "WEEK-01", "SALES-01", "GP-01", "FUN-01", "TMZ-01"}
         if scope[:2] == ("CL", "YD"):
             required.add("CL-YD-001")
@@ -277,8 +281,12 @@ def investigate(request, fetch):
                       totals=overview(pair, full), macro=macro, rules=rules,
                       limits=["Предварительная сверка. Закрытие периодов и финансовый допуск не подтверждены.",
                               "Обе недели в одном запросе. Не объединять результаты разных запусков.",
+                              "Выкупаемость — отношение оборотов за период, не доля выкупленных заказов одной когорты.",
+                              "ВП факт API до расходов на РК. Наценка зависит от оценочной себестоимости.",
                               "Проценты и средняя цена при неположительном знаменателе не интерпретируются.",
                               "Все МАКРО по коду. Приоритеты выбирает аналитик. Причины требуют проверки."])
+        if "CL-YD-001" in rules:
+            result["limits"].append("CL / YD: созданный оборот централизован. Выкупаемость только для всей пары.")
         return bounded(result)
     except Discrepancy as exc:
         reason = exc.safe_reason
@@ -288,6 +296,8 @@ def investigate(request, fetch):
         reason = {"input": "Проверьте канал, маркетплейс, дату и режим. Дополнительные фильтры запрещены.",
                   "knowledge": "Проверьте карточки и указатель.", "market": "Проверьте формат ответа MCP.",
                   "coverage": "Не сошлась сверка покрытия МАКРО."}.get(step, "Не удалось сверить обзор.")
+    if not reason or not all(c.isalpha() or c in " ,.:()−-" for c in reason):
+        reason = "Проверка не пройдена. См. этап сверки."
     return dict(status="BLOCKED", output_mode=mode, step=step, reason=reason, row_counts=counts)
 
 

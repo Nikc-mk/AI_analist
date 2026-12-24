@@ -1,7 +1,9 @@
 """Synthetic SSAS results for a market, including centrally recorded orders."""
+from dataclasses import replace
 from datetime import date, timedelta
 import json
 import unittest
+from unittest.mock import patch
 
 
 REQUEST = dict(channel="CL", market="YD", end_date="2026-12-20")
@@ -255,6 +257,26 @@ class Market(unittest.TestCase):
         self.assertNotRegex(json.dumps(r), r'cab-a|private-version|"(rows|revenue|gp|cost|average_price|created_revenue|delta_gp|delta_revenue|delta_created_revenue|delta_average_price|declines|offsets|checked_facts)"\s*:')
         self.assertEqual(r["macro"]["profiles"][0]["delta_gp_sign"], -1)
 
+    def test_examples_in_cards_and_worker_errors_do_not_bypass_redaction(self):
+        import knowledge
+        from .weekly import Block
+        from .weekly_market import investigate
+        cards = knowledge.load()
+        card = cards["WEEK-01"]
+        cards[card.id] = replace(card, body=card.body + "\nПример: 12 345 ₽.")
+        with patch.object(knowledge, "load", return_value=cards):
+            r = self.run_case()
+        self.assertEqual(r["rules"]["WEEK-01"], "confirmed")
+        self.assertNotIn("12 345", json.dumps(r, ensure_ascii=False))
+
+        def faulty(*args):
+            raise Block("GP: 9654321")
+
+        for mode in ("full", "percent_only"):
+            blocked = investigate(REQUEST | dict(output_mode=mode), faulty)
+            self.assertEqual(blocked["status"], "BLOCKED")
+            self.assertNotIn("9654321", json.dumps(blocked))
+
     def test_orders_do_not_establish_that_a_scheme_has_sales(self):
         data = fixture()
         for r in rows(data, "day", Кабинет="cab-c"):
@@ -303,21 +325,21 @@ class Market(unittest.TestCase):
     def test_many_categories_stay_complete_or_fail_without_partial_output(self):
         data = fixture()
         for r in rows(data, "macro"):
-            for i in range(4):
+            for _ in range(5):
                 other = r.copy()
                 other[6] = f"M{len(data['rows'])}"
                 update(other, Revenue=0, RawRevenue=0, GP=0, RawGP=0)
                 data["rows"].append(other)
         data["row_count"] = len(data["rows"])
         for r in rows(data, "day", Кабинет="cab-a"):
-            update(r, FactRows=14, CompleteRows=14)
+            update(r, FactRows=17, CompleteRows=17)
         for r in rows(data, "total"):
-            update(r, FactRows=105, CompleteRows=105)
+            update(r, FactRows=126, CompleteRows=126)
         for mode in ("full", "percent_only"):
             result = self.run_case(data, output_mode=mode)
             self.assertEqual(result["status"], "PRELIMINARY")
             m = result["macro"]
-            self.assertEqual(len(m["profiles"]), 172)
+            self.assertEqual(len(m["profiles"]), 214)
             decoded = [dict(zip(m["profile_fields"], row, strict=True)) for row in m["profiles"]]
             self.assertEqual(len({p["key"] for p in decoded}), m["count"])
             self.assertEqual("gp" in decoded[0], mode == "full")

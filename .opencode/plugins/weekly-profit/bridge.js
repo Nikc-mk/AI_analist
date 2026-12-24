@@ -125,7 +125,7 @@ async function run(spec, root, input, context, source, authorize) {
         if (msg.result.output_mode !== mode || (mode === "percent_only" && hasAmounts(msg.result))) break
         if (msg.result.status === "BLOCKED") {
           const { step, reason, row_counts, numeric_formats, gp_checks } = msg.result
-          if (mode === "percent_only") {
+          if (mode === "percent_only" || spec === market) {
             if (![...stages, ...spec.steps, "output", "input", "knowledge"].includes(step)) break
             // Do not forward arbitrary numerical diagnostics from a stale or damaged worker.
             const safe = typeof reason === "string" && /^[\p{L} ,.:()−-]+$/u.test(reason)
@@ -147,7 +147,11 @@ async function run(spec, root, input, context, source, authorize) {
                 (mode === "percent_only" && fields.some(k => amounts.has(k))) ||
                 macro.profiles.some(p => !Array.isArray(p) || p.length !== fields.length)) break
           } else if (macro.profiles.some(p => !p || Array.isArray(p) || !Object.hasOwn(p, "key"))) break
-          return { ...msg.result, source: sourceName, audit }
+          const result = { ...msg.result, source: sourceName, audit }
+          if (Buffer.byteLength(JSON.stringify(result)) > 48 * 1024) {
+            return blocked("output", "Размер сводки всех МАКРО превышает лимит инструмента.")
+          }
+          return result
         }
         const checked = mode === "percent_only" ? msg.result.checked_facts_count : msg.result.checked_facts?.length
         if (!msg.result.item_profiles ||
