@@ -2,15 +2,16 @@
 from collections import defaultdict
 from decimal import Decimal
 import json
+import re
 import sys
 
 import knowledge
 from . import p1
-from .market_dax import COLUMNS, FIELDS, LIMIT, SALES, TOTAL_FIELDS, parameters, query
+from .market_dax import COLUMNS, DAY_KEY, FIELDS, LIMIT, SALES, TOTAL_FIELDS, parameters, query
 from .scope import DataVersionError, check_version, valid_name
-from .weekly import (Block, Discrepancy, calendar_day, check, exchange,
+from .weekly import (Block, Discrepancy, check, exchange,
                      macro_code, numeric_cell, rounded, send, table_rows)
-from .weekly_dax import DAY, DIMS, MACRO, MONEY_TOLERANCE
+from .weekly_dax import DIMS, MACRO, MONEY_TOLERANCE
 from .weekly_output import MAX_BYTES
 
 
@@ -60,6 +61,7 @@ def validate_facts(row, kind):
 def split(data, scope, days, counts):
     channel, market, schemes = scope
     groups = {k: {} for k in FIELDS}
+    calendar = {day.strftime("%Y%m%d"): day for day in days}
     for row in table_rows(data, set(COLUMNS), LIMIT):
         kind = row["Kind"]
         check(kind in groups, "Неизвестная часть ответа")
@@ -71,11 +73,17 @@ def split(data, scope, days, counts):
             check(scheme is None and cabinet is None, "Лишний фильтр кабинета или схемы")
         if kind != "macro":
             check(row[MACRO] is None, "Лишний фильтр МАКРО")
+        value = row[DAY_KEY]
         if kind == "scope":
-            check(row[DAY] is None, "Дата в справочнике кабинетов")
+            check(value is None, "Лишний DayKey в части scope")
             key = (scheme, cabinet)
         else:
-            day = calendar_day(row, days)
+            check(value is not None, f"Пустой DayKey в части {kind}: проверьте дату и время в календаре")
+            day_key = str(value) if type(value) is int else value
+            check(isinstance(day_key, str) and re.fullmatch(r"[0-9]{8}", day_key),
+                  f"Неверный формат DayKey в части {kind} ({type(value).__name__})")
+            day = calendar.get(day_key)
+            check(day is not None, f"DayKey вне заданных недель в части {kind}")
             if kind == "total":
                 key = day
             elif kind == "macro":

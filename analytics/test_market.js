@@ -86,3 +86,18 @@ test("market rejects conflicting representations and returns no rows or monetary
   truncated.source.execute = async () => ({ content: JSON.stringify(cut), structuredContent: cut })
   expect((await truncated.run()).reason).toContain("усечён")
 })
+
+test("first invalid calendar key identifies the failing part without exposing the cell or retrying", async () => {
+  const data = structuredClone(table)
+  data.rows.sort((a, b) => Number(b[0] === "total") - Number(a[0] === "total"))
+  data.rows[0][data.columns.indexOf("[DayKey]")] = "2026-12-13T00:00:00+03:00"
+  const { run, calls } = fixture(data)
+  const result = await run({ output_mode: "percent_only" })
+  expect(result).toMatchObject({
+    status: "BLOCKED", step: "market", row_counts: { scope: 0, total: 0, day: 0, macro: 0 },
+    audit: [{ step: "market", status: "received", max_rows: 10000 }],
+  })
+  expect(calls).toHaveLength(1)
+  expect(result.reason).toMatch(/DayKey.*total/)
+  expect(JSON.stringify(result)).not.toMatch(/2026|03:00|PRIVATE_|cab-a|private-version|"(rows|totals|profiles)":/)
+})

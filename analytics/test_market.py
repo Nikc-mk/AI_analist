@@ -2,36 +2,38 @@
 from dataclasses import replace
 from datetime import date, timedelta
 import json
+import re
 import unittest
 from unittest.mock import patch
 
 
 REQUEST = dict(channel="CL", market="YD", end_date="2026-12-20")
-COLUMNS = ("Kind", "Канал", "Маркетплейс", "Схема работы", "Кабинет", "Дата", "МАКРО код",
+COLUMNS = ("Kind", "Канал", "Маркетплейс", "Схема работы", "Кабинет", "DayKey", "МАКРО код",
            "Revenue", "GP", "Qty", "Cost", "Created", "FactRows", "CompleteRows", "FunnelRows",
            "CreatedRows", "RawRevenue", "RawGP", "RawQty", "RawCost", "RawCreated",
            "Buyout", "Markup", "Price")
 
 
-def fixture():
+def fixture(end_date=date(2026, 12, 20)):
     rows = []
 
     def add(kind, day=None, **fields):
-        record = {"Kind": kind, "Канал": "CL", "Маркетплейс": "YD", "Дата": day, **fields}
+        record = {"Kind": kind, "Канал": "CL", "Маркетплейс": "YD",
+                  "DayKey": int(day.strftime("%Y%m%d")) if day else None, **fields}
         rows.append([record.get(c) for c in COLUMNS])
 
     for scheme, cabinet in [("DBS", "cab-a"), ("DBS", "cab-b"), ("FBS", "cab-c"), ("FBS", "cab-d")]:
         add("scope", **{"Схема работы": scheme, "Кабинет": cabinet})
     for w in (0, 1):
-        end = date(2026, 12, 13) + timedelta(days=7*w)
+        end = end_date - timedelta(days=7*(1-w))
         # Per day: 100 → 150 turnover, 30 → 33 GP, 2 → 3 units. Cost is an estimate.
         rev, gp, qty, cost, orders = (150, 33, 3, 110, 150) if w else (100, 30, 2, 75, 125)
-        add("total", str(end), Revenue=7*rev, GP=7*gp, Qty=7*qty, Cost=7*cost, Created=7*orders,
+        add("total", end, Revenue=7*rev, GP=7*gp, Qty=7*qty, Cost=7*cost, Created=7*orders,
             RawRevenue=7*rev, RawGP=7*gp, RawQty=7*qty, RawCost=7*cost, RawCreated=7*orders,
             Buyout=rev/orders, Markup=gp/cost, Price=rev/qty,
             FactRows=21, CompleteRows=21, FunnelRows=7, CreatedRows=7)
         for i in range(7):
-            d = str(end-timedelta(days=i)) + "T00:00:00"
+            d = end - timedelta(days=i)
             add("day", d, Revenue=rev-20, GP=gp-5, Qty=qty-1, Cost=cost-10, Created=orders,
                 FactRows=2, CompleteRows=2, FunnelRows=1, CreatedRows=1,
                 **{"Схема работы": "DBS", "Кабинет": "cab-a"})
@@ -134,12 +136,50 @@ class Market(unittest.TestCase):
                 self.assertEqual(self.run_case(**options)["status"], "BLOCKED")
                 self.assertFalse(self.calls)
 
-    def test_reference_week_crosses_the_year_and_no_version_is_explicit(self):
+    def test_calendar_key_from_cube_for_totals_and_details(self):
         data = fixture()
+        data["rows"].sort(key=lambda row: row[0] != "total")
+        self.assertEqual(data["rows"][0][5], 20261213)
+        for r in rows(data, "macro"):
+            r[5] = str(r[5])
+        result = self.run_case(data, output_mode="percent_only")
+        self.assertEqual(result["status"], "PRELIMINARY", result)
+        self.assertEqual(result["checks"]["days"], 14)
+        self.assertEqual(result["totals"]["gp_growth_pct"], 10)
+        self.assertEqual(result["row_counts"], dict(scope=4, total=2, day=28, macro=42))
+        self.assertEqual(len(self.calls), 1)
+        # Inspect the wire schema: synthetic responses alone cannot exercise DAX.
+        projections = re.findall(r'"DayKey",\s*(.*?),\s*"МАКРО код",', self.calls[0][1], re.DOTALL)
+        self.assertEqual(len(projections), 5)
+        self.assertEqual(projections[2], "BLANK()")
+        for i in (0, 1, 3, 4):
+            source = "MAX('Календарь'[Дата])" if i < 2 else "'Календарь'[Дата]"
+            expr = " ".join(projections[i].split())
+            self.assertIn("VAR __d = " + source, expr)
+            self.assertIn("IF(NOT(ISBLANK(__d)), IF(__d = DATE(YEAR(__d), MONTH(__d), DAY(__d)),", expr)
+            self.assertIn("YEAR(__d) * 10000 + MONTH(__d) * 100 + DAY(__d)", expr)
+
+    def test_bad_first_key_is_blocked_without_echoing_source_or_guessing_a_date(self):
+        for kind, key in [("total", None), ("day", "2026-12-13T00:00:00Z"),
+                          ("macro", "2026-12-13T00:00:00+03:00"), ("total", 46369),
+                          ("day", True), ("total", 20261213.5), ("macro", " 20261213"),
+                          ("day", "private"), ("macro", 20261221), ("total", 20260229)]:
+            with self.subTest(kind=kind, key=key):
+                data = fixture()
+                data["rows"].sort(key=lambda r: r[0] != kind)
+                update(data["rows"][0], DayKey=key)
+                result = self.run_case(data)
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertEqual(result["step"], "market")
+                self.assertIn(kind, result["reason"])
+                self.assertIn("DayKey", result["reason"])
+                self.assertNotIn(str(key), result["reason"])
+                self.assertFalse(any(result["row_counts"].values()))
+                self.assertFalse({"totals", "macro"} & result.keys())
+
+    def test_reference_week_crosses_the_year_and_no_version_is_explicit(self):
+        data = fixture(date(2027, 1, 7))
         del data["data_version"]
-        for row in data["rows"]:
-            if row[5]:
-                row[5] = str(date.fromisoformat(row[5][:10]) + timedelta(days=18))
         r = self.run_case(data, end_date="2027-01-07")
         self.assertFalse(r["version_checked"])
         self.assertEqual(r["periods"], [["2026-12-25", "2026-12-31"], ["2027-01-01", "2027-01-07"]])
@@ -167,8 +207,8 @@ class Market(unittest.TestCase):
     def test_scope_and_calendar_are_checked_even_when_amounts_match(self):
         for kind, change in [("day", {"Кабинет": "private"}), ("scope", {"Схема работы": "FBP"}),
                              ("macro", {"Канал": "ЕКОМ"}), ("total", {"Маркетплейс": "WB"}),
-                             ("total", {"Дата": "2026-12-12"}), ("day", {"Дата": "2026-12-07T01:00:00"}),
-                             ("macro", {"Дата": "2026-12-21"}), ("macro", {"МАКРО код": " "}),
+                             ("total", {"DayKey": 20261212}), ("day", {"DayKey": "2026-12-07T01:00:00"}),
+                             ("scope", {"DayKey": 20261207}), ("macro", {"МАКРО код": " "}),
                              ("macro", {"МАКРО код": 1}), ("day", {"МАКРО код": "A"})]:
             data = fixture()
             update(rows(data, kind)[0], **change)

@@ -9,7 +9,8 @@ MACRO_FIELDS = ("Revenue", "GP", "FactRows", "RawRevenue", "RawGP")
 DAY_FIELDS = (*SALES, "Created", "FactRows", "CompleteRows", "FunnelRows", "CreatedRows")
 TOTAL_FIELDS = (*DAY_FIELDS, *("Raw" + k for k in SALES), "RawCreated", "Buyout", "Markup", "Price")
 FIELDS = {"scope": (), "total": TOTAL_FIELDS, "day": DAY_FIELDS, "macro": MACRO_FIELDS}
-COLUMNS = ("Kind", *DIMS, DAY, MACRO, *TOTAL_FIELDS)
+DAY_KEY = "DayKey"
+COLUMNS = ("Kind", *DIMS, DAY_KEY, MACRO, *TOTAL_FIELDS)
 
 
 def parameters(request):
@@ -58,7 +59,17 @@ def query(scope, days):
     def project(kind, fields):
         # UNION matches by position. Keep a single ordered schema, with BLANK
         # placeholders outside SUMMARIZECOLUMNS so they cannot create empty groups.
-        return [f'"{k}", ' + (f'"{kind}"' if k == "Kind" else fields.get(k, "BLANK()")) for k in COLUMNS]
+        values = {"Kind": f'"{kind}"', **fields}
+        if DAY in fields:
+            # Encode the actual calendar value before UNION or the client can
+            # coerce DateTime. Blank and non-midnight values must fail validation.
+            values[DAY_KEY] = (
+                f"VAR __d = {fields[DAY]}\n"
+                "        RETURN IF(NOT(ISBLANK(__d)),\n"
+                "            IF(__d = DATE(YEAR(__d), MONTH(__d), DAY(__d)),\n"
+                "                YEAR(__d) * 10000 + MONTH(__d) * 100 + DAY(__d)))"
+            )
+        return [f'"{k}", ' + values.get(k, "BLANK()") for k in COLUMNS]
 
     identity = {k: f"SELECTEDVALUE({dims[k]})" for k in DIMS[:2]}
     row = call("ROW", *project("total", {**identity, DAY: f"MAX({dims[DAY]})", **measures}))
