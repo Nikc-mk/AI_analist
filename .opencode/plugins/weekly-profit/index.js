@@ -25,7 +25,7 @@ export default Plugin.define({
         end_date: { type: "string", pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
         output_mode: {
           type: "string", enum: ["percent_only", "full"],
-          description: "По умолчанию percent_only без денежных сумм. full — с суммами.",
+          description: "По умолчанию full: суммы и МАКРО в формате «Название (код)». Для внешней сверки явно укажи percent_only без сумм и названий. Товары — только Товар_Но.",
         },
       }
       const itemOffset = {

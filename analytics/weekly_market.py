@@ -8,8 +8,8 @@ import sys
 
 import knowledge
 from . import p1
-from .market_dax import (COLUMNS, DAY_KEY, DRILL_FIELDS, FIELDS, KEY_FLAGS, LIMIT, ORDER_FIELDS, SALES, TOTAL_FIELDS, TRACE_FIELDS,
-                         comparison_windows, parameters, query)
+from .market_dax import (COLUMNS, DAY_KEY, DEFAULT_MODE, DRILL_FIELDS, FIELDS, KEY_FLAGS, LIMIT, MACRO_NAME,
+                         ORDER_FIELDS, SALES, TOTAL_FIELDS, TRACE_FIELDS, comparison_windows, parameters, query)
 from .seasonality import compare, growth
 from .scope import UNAVAILABLE_FUNNEL, DataVersionError, blank_cabinet, check_version, is_b2b, valid_name
 from .weekly import (Block, Discrepancy, check, economics, exchange,
@@ -26,6 +26,10 @@ BRIDGE = ("Revenue", "GP", "FactRows")
 RATIOS = {"Markup": ("GP", "Cost"), "Price": ("Revenue", "Qty")}
 # CL-YD-001: C&C covers C&C, DBS and FBS together; express has its own funnel.
 CL_YD_FUNNEL = ("C&C", "express")
+ECOM_YD = ("ЕКОМ", "YD")
+# ECOM-YD-001: match the two cabinet identifiers, never the schemes as a whole.
+ECOM_YD_MEMBERS = {"YD ECOM FBO": "FBO", "YD ECOM FBS": "FBS"}
+SHARED_SOURCE = "FBO+FBS"
 
 
 class FunnelBlock(Block):
@@ -207,6 +211,10 @@ def split(data, scope, days, counts, diagnostics, codes=(), ids=()):
             check(scheme is None and cabinet is None, "Лишний фильтр кабинета или схемы")
         if kind not in ("macro", "hist_macro", "detail", "item", "trace", "trace_total"):
             check(row[MACRO] is None, "Лишний фильтр МАКРО")
+        if kind != "macro":
+            check(row[MACRO_NAME] is None, "Лишнее название МАКРО")
+        else:
+            check(row[MACRO_NAME] is None or isinstance(row[MACRO_NAME], str), "Неверный тип названия МАКРО")
         if kind not in ("item", "trace", "trace_total"):
             check(row.get(ITEM) is None, "Лишний фильтр товара")
         value = row[DAY_KEY]
@@ -318,13 +326,51 @@ def reconcile(rows, control, fields):
         match(value, control[key], key)
 
 
+def sales_metrics(pair):
+    return economics([tuple(r[k] for k in ("Revenue", "Cost", "GP", "Qty")) if r else None for r in pair])
+
+
+def sales_source(batches, pair):
+    """Fourteen days of sales for one scheme or exactly the shared funnel's members."""
+    def contribution(a, b, key):
+        if (a or b) and pair[0][key] > 0:
+            delta = (b[key] if b else 0) - (a[key] if a else 0)
+            return rounded(100 * delta / pair[0][key])
+
+    observations = [aggregate(rows, SALES) if rows else None for rows in batches]
+    weeks = [[r for r in week if r] for week in (observations[:7], observations[7:])]
+    values = [aggregate(week, SALES) if week else None for week in weeks]
+    rates = sales_metrics(values)
+    return dict(
+        source_counts=list(map(len, batches)),
+        daily_qty=[float(r["Qty"]) if r else None for r in observations],
+        daily_gp_contribution_pp=[contribution(a, b, "GP") for a, b in zip(observations[:7], observations[7:])],
+        qty=[float(r["Qty"]) if r else None for r in values], qty_growth_pct=rates["qty_growth_pct"],
+        revenue_growth_pct=rates["revenue_growth_pct"], gp_growth_pct=rates["gp_growth_pct"],
+        average_price_growth_pct=rates["unit_revenue_growth_pct"], unit_gp_growth_pct=rates["unit_gp_growth_pct"],
+        revenue_contribution_pp=contribution(*values, "Revenue"), gp_contribution_pp=contribution(*values, "GP"))
+
+
 def created_by_scheme(daily, days, pair, scope, *, item_totals=None):
     """Compare recorded sources. A day without an amount is not a zero-order day."""
     channel, market, schemes = scope
     if (channel, market) == ("CL", "YD"):
         schemes = CL_YD_FUNNEL
+    shared = (channel, market) == ECOM_YD
+    if shared:
+        schemes = (*schemes, SHARED_SOURCE)
+    paired_sales = defaultdict(list)
     by_day, sources = defaultdict(list), Counter()
-    for (day, scheme, _), row in daily.items():
+    for (day, scheme, cabinet), row in daily.items():
+        if shared and cabinet in ECOM_YD_MEMBERS:
+            check(scheme == ECOM_YD_MEMBERS[cabinet], "ЕКОМ YD: неверная схема участника общей воронки")
+            if row["FactRows"]:
+                paired_sales[day].append(row)
+            if scheme == "FBS":
+                if row["Created"] or row["RawCreated"] or row["OrderedQty"]:
+                    raise FunnelBlock("ЕКОМ YD: ненулевая воронка на парном кабинете FBS. Проверьте привязку.")
+                continue  # Zero placeholders are not a second source for this pair.
+            scheme = SHARED_SOURCE
         if scheme not in schemes and row["Created"]:
             raise FunnelBlock(f"CL YD: ненулевой созданный оборот на {scheme}. Проверьте привязку воронки.")
         if scheme not in schemes and row["OrderedQty"]:
@@ -333,6 +379,9 @@ def created_by_scheme(daily, days, pair, scope, *, item_totals=None):
             sources[scheme, day] += 1
         if row["CreatedRows"]:
             by_day[scheme, day].append(row)
+
+    if shared and item_totals is None and {day for _, day in by_day} != set(days):
+        raise FunnelBlock("ЕКОМ YD: нулевая строка парного FBS не подтверждает день воронки.")
 
     def weekly(values):
         return [sum(week) if None not in week else None for week in (values[:7], values[7:])]
@@ -356,18 +405,24 @@ def created_by_scheme(daily, days, pair, scope, *, item_totals=None):
         money, qty = weekly(amounts), weekly(quantities)
         units = [unit(a, q) for a, q in zip(money, qty)]
         comparisons = list(zip(amounts[:7], amounts[7:]))
-        contributions.append(contribution(*money))
+        effect = contribution(*money)
+        # A source with no amount on any day contributes no rows to the
+        # control. A partially observed source still prevents a complete bridge.
+        if not shared or any(batches):
+            contributions.append(effect)
         result[scheme] = dict(
             source_counts=list(map(len, batches)),
             daily_ordered_qty=[float(q) if q is not None else None for q in quantities],
             ordered_qty=[float(q) if q is not None else None for q in qty],
             ordered_qty_growth_pct=rounded(growth(*qty)), created_unit_growth_pct=rounded(growth(*units)),
-            created_growth_pct=rounded(growth(*money)), created_contribution_pp=rounded(contributions[-1]),
+            created_growth_pct=rounded(growth(*money)), created_contribution_pp=rounded(effect),
             daily_created_growth_pct=[rounded(growth(a, b)) for a, b in comparisons],
             daily_created_contribution_pp=[rounded(contribution(a, b)) for a, b in comparisons])
         if item_totals is not None:
             result[scheme]["funnel_source_counts"] = [sources[scheme, day] for day in days]
-    if None not in contributions:
+        if scheme == SHARED_SOURCE:
+            result[scheme]["paired_sales"] = sales_source([paired_sales[d] for d in days], pair)
+    if contributions and None not in contributions:
         expected = (growth(pair[0]["Created"], pair[1]["Created"]) if item_totals is None
                     else contribution(*item_totals))
         if abs(sum(contributions) - expected) > Decimal("0.01"):
@@ -387,8 +442,9 @@ def controls(groups, scope, days):
         for key, sources_by_scheme in sources.items():
             if row[key]:
                 sources_by_scheme[scheme][int(day >= days[7])].add(cabinet)
-    check(all(all(weeks) for weeks in sources["FactRows"].values()),
-          "Нет подтверждения продаж по схеме за одну из недель")
+    if (channel, market) != ECOM_YD:
+        check(all(all(weeks) for weeks in sources["FactRows"].values()),
+              "Нет подтверждения продаж по схеме за одну из недель")
     for (day, code), row in groups["macro"].items():
         by_day[day].append(row)
         by_code[code][int(day >= days[7])].append(row)
@@ -431,6 +487,18 @@ def controls(groups, scope, days):
     return pair, macros, info
 
 
+def ecom_yd_limits(info, periods, roster):
+    yield ("ЕКОМ YD: FBO+FBS — общий источник только двух кабинетов по ECOM-YD-001. "
+           "Сравни с paired_sales, не прибавляй их к продажам. В created_by_scheme FBO и FBS — остальные кабинеты.")
+    if not all((scheme, cabinet) in roster for cabinet, scheme in ECOM_YD_MEMBERS.items()):
+        yield "Справочник не подтверждает оба кабинета общей воронки. Сопоставимость с paired_sales не установлена."
+    for w, (start, end) in enumerate(periods):
+        missing = [s for s, counts in info["sales_cabinets_by_scheme"].items() if not counts[w]]
+        if missing:
+            yield (f"ЕКОМ YD, {start}–{end}: нет учтённых операций по схемам: {', '.join(missing)}. "
+                   "Итог по загруженному факту. Нулевые продажи не подтверждены, проверьте полноту загрузки.")
+
+
 def sign(value):
     return (value > 0) - (value < 0) if value is not None else None
 
@@ -464,6 +532,17 @@ def overview(pair, full):
     metrics = economics([(r["Revenue"], r["Cost"], r["GP"], r["Qty"]) for r in pair])
     result["unit_gp_growth_pct"] = metrics["unit_gp_growth_pct"]
     return result
+
+
+def macro_names(rows):
+    """Keep the code as key; never choose an arbitrary label for a conflict."""
+    names = {}
+    for (_, code), row in rows.items():
+        label = (row[MACRO_NAME] or "").strip()
+        name = label if code and valid_name(label) else None
+        if names.setdefault(code, name) != name:
+            names[code] = None
+    return names
 
 
 def profiles(pair, parts, full, *, control=None):
@@ -571,8 +650,8 @@ def bounded(result, cards):
 
 def investigate(request, fetch, *, item_analysis=None):
     step = "input"
-    full = isinstance(request, dict) and request.get("output_mode") == "full"
-    mode = "full" if full else "percent_only"
+    mode = "percent_only" if isinstance(request, dict) and request.get("output_mode") == "percent_only" else DEFAULT_MODE
+    full = mode == "full"
     drill = item_analysis is not None
     trace = drill and isinstance(request, dict) and "inspect_items" in request
     counts = dict.fromkeys(TRACE_FIELDS if trace else DRILL_FIELDS if drill else FIELDS, 0)
@@ -598,6 +677,8 @@ def investigate(request, fetch, *, item_analysis=None):
             required.add("CL-YD-001")
         if scope[0] == "ЕКОМ":
             required.add("ECOM-01")
+        if scope[:2] == ECOM_YD:
+            required.add("ECOM-YD-001")
         check(required <= rules.keys(), "Не хватает обязательных правил")
         step = "market"
         data = fetch(step, query(scope, days, codes, ids), LIMIT)
@@ -617,6 +698,10 @@ def investigate(request, fetch, *, item_analysis=None):
         created = created_by_scheme(groups["day"], days, pair, scope)
         step = "coverage"
         macro = profiles(pair, macros, full)
+        if full:
+            names = macro_names(groups["macro"])
+            for profile in macro["profiles"]:
+                profile["name"] = names[profile["key"]]
         step = "history"
         seasonality = compare(groups, days, pair, macros, macro["profiles"])
         step = "output"
@@ -638,7 +723,9 @@ def investigate(request, fetch, *, item_analysis=None):
                               "weekdays — сдвиг на 52 недели, calendar — те же даты. scope_changed — менялся состав продающих кабинетов, incomplete — не все дни. Один аналог не доказывает норму.",
                               "detected — наблюдение, не ошибка.",
                               "Для отношений нужен положительный знаменатель.",
-                              "МАКРО по коду. Приоритеты выбирай сам. Проверь причины."])
+                              "Приоритеты выбирай сам. Проверь причины."])
+        if full:
+            result["limits"].append("МАКРО показывай как «Название (код)» по name и key. При name=null укажи код и «название не подтверждено». Товары — только Товар_Но.")
         result["limits"].append("Исключены кабинеты без названия и с B2B по краям.")
         if any(t["BlankCreatedRows"] for t in pair):
             result["limits"].append("Строки без order_amount допустимы. Среди них не найдено строк с ненулевым order_qty. Полнота загрузки не подтверждена.")
@@ -646,6 +733,8 @@ def investigate(request, fetch, *, item_analysis=None):
             result["limits"].append("WB: общие показы недоступны. CTR и конверсии от показов не рассчитывать.")
         if scope[0] == "CL":
             result["limits"].extend(cl_funnel_limits(scope[1], scope[2], result["funnel_checks"]))
+        if scope[:2] == ECOM_YD:
+            result["limits"].extend(ecom_yd_limits(info, result["periods"], groups["scope"]))
         if drill:
             step = "items"
             result["item_profiles"] = item_analysis(groups, days, pair, macros, codes, full,

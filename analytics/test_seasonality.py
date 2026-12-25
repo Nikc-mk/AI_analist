@@ -256,7 +256,7 @@ class Seasonality(unittest.TestCase):
 
     def test_history_in_drill_keeps_the_same_market_and_no_item_history(self):
         from .market_items import investigate
-        overview = self.run_case(with_history(fixture(END)))
+        overview = self.run_case(with_history(fixture(END)), output_mode="percent_only")
         data = with_history(item_fixture(end=END))
         data["rows"].reverse()
         calls = []
@@ -265,7 +265,8 @@ class Seasonality(unittest.TestCase):
             calls.append(query)
             return data
 
-        drill = investigate(REQUEST | dict(end_date=END.isoformat(), inspect_macros=["A", "B"]), fetch)
+        drill = investigate(REQUEST | dict(end_date=END.isoformat(), inspect_macros=["A", "B"],
+                                           output_mode="percent_only"), fetch)
         self.assertEqual(drill["status"], "PRELIMINARY", drill)
         for k in ("seasonality", "totals", "macro"):
             self.assertEqual(drill[k], overview[k])

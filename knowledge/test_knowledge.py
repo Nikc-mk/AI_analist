@@ -28,6 +28,10 @@ class Coverage(unittest.TestCase):
 
     def test_sales_scope_and_followup(self):
         cards = load()
+        for topic in ("sales", "funnel", "advertising"):
+            for channel, market in (("CL", "YD"), ("ЕКОМ", "YD"), ("ЕКОМ", "OZON")):
+                ids = {c.id for c in select(cards, channel, market, [topic], "FBS")}
+                self.assertEqual("ECOM-YD-001" in ids, (channel, market) == ("ЕКОМ", "YD"))
         for channel, market in [("CL", "WB"), ("ЕКОМ", "YD")]:
             ids = [c.id for c in select(cards, channel, market, ["advertising"])]
             self.assertNotIn("CL-YD-001", ids)

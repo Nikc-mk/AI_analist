@@ -26,6 +26,7 @@ def item_fixture(codes=("A", "B"), end=date(2026, 12, 20)):
         cost = (80 if current else 50) if code == "A" else 10
         control = macro.copy()
         control[0] = "detail"
+        update(control, **{"МАКРО название": None})
         update(control, Qty=qty, RawQty=qty, Cost=cost, RawCost=cost, CompleteRows=1)
         part = control.copy()
         part[0], part[-1] = "item", item
@@ -73,6 +74,34 @@ def traced_fixture():
     return data
 
 
+def shared_yd_fixture(other="FBO"):
+    """Only the exact pair shares the first funnel. A third cabinet owns the second."""
+    data = traced_fixture()
+    extra = f"YD ECOM {other} EXTRA"
+    for r in data["rows"]:
+        r[1:3] = ["ЕКОМ", "YD"]
+        if r[4]:
+            r[3] = "FBO" if r[3] == "C&C" else "FBS"
+            r[4] = "YD ECOM " + r[3]
+    for scheme, cabinet in [(other, extra), ("FBP", "cab-p"), ("DBS", "cab-d")]:
+        r = rows(data, "scope")[0].copy()
+        r[3:5] = [scheme, cabinet]
+        data["rows"].append(r)
+    for kind in ("day", "trace"):
+        for r in rows(data, kind, Кабинет="YD ECOM FBS"):
+            part = r.copy()
+            part[3:5] = [other, extra]
+            if r[5] == 20261220 or not r[12]:
+                data["rows"].remove(r)
+            else:
+                update(part, Revenue=None, GP=None, Qty=None, Cost=None, FactRows=None, CompleteRows=None)
+                update(r, Created=None, RawCreated=None, OrderedQty=None, RawOrderedQty=None,
+                       OrderedRows=None, PairedRows=None, CreatedRows=None, FunnelRows=None)
+            data["rows"].append(part)
+    data["row_count"] = len(data["rows"])
+    return data
+
+
 def extra_items(data, moves):
     """Split one A day in each week without changing any financial total."""
     for w, day in enumerate((20261213, 20261220)):
@@ -105,6 +134,61 @@ class MarketItems(unittest.TestCase):
             return data if data is not None else item_fixture(codes)
 
         return investigate(REQUEST | {"inspect_macros": list(codes)} | options, fetch)
+
+    def test_ecom_yd_shared_funnel_is_by_exact_cabinet_not_by_scheme(self):
+        opts = dict(channel="ЕКОМ", inspect_items=["repeat", "in", "out"])
+        for other in ("FBO", "FBS"):
+            data = shared_yd_fixture(other)
+            result = self.run_case(data, **opts)
+            self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+            self.assertEqual(result["output_mode"], "full")
+            self.assertEqual(result["totals"]["created_revenue"], [875, 1050])
+            self.assertEqual(result["totals"]["qty"], [14, 21])
+            self.assertTrue(result["checks"]["item_sources"])
+            sources = result["created_by_scheme"]
+            self.assertEqual(sources["FBO+FBS"]["ordered_qty"], [70, 35])
+            self.assertEqual(sources["FBO+FBS"]["paired_sales"]["qty"], [14, 19])
+            self.assertEqual(sources[other]["ordered_qty"], [14, 28])
+            self.assertEqual(sources["FBO+FBS"]["created_contribution_pp"], -16)
+            self.assertEqual(sources[other]["created_contribution_pp"], 36)
+            item = result["item_profiles"]["profiles"][0]
+            paired = item["created_by_scheme"]["FBO+FBS"]
+            self.assertEqual(paired["paired_sales"]["qty"], [4, 6])
+            self.assertEqual(paired["paired_sales"]["daily_qty"], [None]*3+[1]*4+[None]*3+[2]*3+[None])
+            self.assertEqual(paired["paired_sales"]["daily_gp_contribution_pp"], [None]*3+[-5.71]*3+[-9.52])
+            self.assertEqual(sum(paired["source_counts"]), 8)
+            self.assertEqual(item["sales_by_scheme"]["FBS"]["qty"], [None, 6 if other == "FBO" else 8])
+            self.assertNotIn("name", item)
+            # A distinct FBS can have its own funnel. A misplaced one on the member cannot.
+            if other == "FBS":
+                for row in rows(data, "day", DayKey=20261220, Кабинет="YD ECOM FBS EXTRA"):
+                    row[4] = "YD ECOM FBS"
+                blocked = self.run_case(data, **opts)
+                self.assertEqual((blocked["status"], blocked["step"]), ("BLOCKED", "reconcile"))
+                self.assertIn("FBS", blocked["reason"])
+                self.assertNotIn("totals", blocked)
+
+    def test_other_fbo_cannot_offset_repeated_errors_in_fully_covered_pair_sales(self):
+        data = shared_yd_fixture()
+        opts = dict(channel="ЕКОМ", inspect_items=["repeat", "in", "out"])
+        for day in (20261218, 20261219):
+            # Split the same item between the paired FBS and an independent FBO.
+            for kind in ("day", "trace"):
+                for cabinet in ("YD ECOM FBS", "YD ECOM FBO EXTRA"):
+                    update(rows(data, kind, DayKey=day, Кабинет=cabinet)[0], Revenue=55, GP=4,
+                           Qty=1, Cost=40, FactRows=1, CompleteRows=1)
+            for kind in ("macro", "detail", "item"):
+                r = rows(data, kind, DayKey=day, **{"МАКРО код": "A"})[0]
+                update(r, FactRows=2)
+                if kind != "macro":
+                    update(r, CompleteRows=2)
+        update(rows(data, "total")[1], FactRows=23, CompleteRows=23)
+        result = self.run_case(data, **opts)
+        self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+        for day in (20261218, 20261219):
+            update(rows(data, "trace", DayKey=day, Кабинет="YD ECOM FBS")[0], GP=4.01)
+            update(rows(data, "trace", DayKey=day, Кабинет="YD ECOM FBO EXTRA")[0], GP=3.99)
+        self.assertEqual(self.run_case(data, **opts)["status"], "BLOCKED")
 
     def test_orders_can_span_both_weeks_when_sales_do_not(self):
         data = traced_fixture()
@@ -324,7 +408,7 @@ class MarketItems(unittest.TestCase):
         self.assertNotIn("item_profiles", result)
 
     def test_market_and_items_share_one_reconciled_run(self):
-        result = self.run_case()
+        result = self.run_case(output_mode="percent_only")
         self.assertEqual(result["status"], "PRELIMINARY", result)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(result["output_mode"], "percent_only")
@@ -365,7 +449,7 @@ class MarketItems(unittest.TestCase):
     def test_item_drill_keeps_both_cl_ozon_funnels_in_market_control(self):
         end = date(2026, 1, 11)
         data = independent_funnels(item_fixture(end=end), "OZON")
-        result = self.run_case(data, market="OZON", end_date=end.isoformat())
+        result = self.run_case(data, market="OZON", end_date=end.isoformat(), output_mode="percent_only")
         self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
         self.assertEqual(len(self.calls), 1)
         self.assertTrue(result["checks"]["item_totals"])
@@ -529,7 +613,7 @@ class MarketItems(unittest.TestCase):
         codes = ("new", "A", "B")
         data = item_fixture(codes)
         data.pop("data_version")
-        relative = self.run_case(data, codes)
+        relative = self.run_case(data, codes, output_mode="percent_only")
         calls = self.calls
         full = self.run_case(data, codes, output_mode="full")
         self.assertEqual(calls, self.calls)

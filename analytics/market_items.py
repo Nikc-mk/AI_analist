@@ -7,7 +7,7 @@ import sys
 
 from . import weekly_market as market
 from .market_dax import DETAIL_FIELDS, FUNNEL_FIELDS, MACRO_FIELDS, SALES
-from .weekly import check, economics, exchange, rounded, send
+from .weekly import check, exchange, rounded, send
 from .weekly_output import MAX_ITEMS
 
 
@@ -61,13 +61,9 @@ def observations(groups, days, macros, codes):
         yield code, control, items, active
 
 
-def sales_metrics(pair):
-    return economics([tuple(r[k] for k in ("Revenue", "Cost", "GP", "Qty")) if r else None for r in pair])
-
-
 def metrics(pair, full):
     # Keep the cabinet pilot's rules for missing weeks, returns and positive bases.
-    values = sales_metrics(pair)
+    values = market.sales_metrics(pair)
     result = {k: values[k] for k in ("qty_growth_pct", "margin_pct", "margin_change_pp", "unit_gp_growth_pct")}
     result["qty"] = [float(q) if q is not None else None for q in values["qty"]]
     result["average_price_growth_pct"] = values["unit_revenue_growth_pct"]
@@ -87,7 +83,7 @@ def daily_profile(rows, days, profile, base_gp):
     daily = dict(qty=qty, revenue_growth_pct=[], gp_growth_pct=[], average_price_growth_pct=[],
                  unit_gp_growth_pct=[], gp_contribution_pp=[])
     for a, b in zip(data[:7], data[7:], strict=True):
-        values = sales_metrics((a, b))
+        values = market.sales_metrics((a, b))
         for name in ("revenue_growth_pct", "gp_growth_pct", "unit_gp_growth_pct"):
             daily[name].append(values[name])
         daily["average_price_growth_pct"].append(values["unit_revenue_growth_pct"])
@@ -193,11 +189,35 @@ def reconcile_cabinet(rows, control):
           "Состав строк воронки товара противоречит срезу кабинета")
     # Additional blank events do not change the control sum. Nonzero
     # quantities outside the paired rows were already ruled out by the market.
+    errors = {}
     for counter, fields in (("FactRows", SALES), ("CreatedRows", ("Created", "RawCreated")),
                             ("PairedRows", ("OrderedQty", "RawOrderedQty"))):
         if part[counter] == (control[counter] or 0):
             for key in fields:
                 market.match(part[key], control[key] or 0, key)
+                errors[key] = part[key] - (control[key] or 0)
+    return errors
+
+
+def check_delta(error, key, pair):
+    # A cent on opposite sides of the comparison can become two cents
+    # in the delta, or many percentage points on a small market base.
+    market.match(error, 0, key)
+    if key in ("Revenue", "GP", "Created") and pair[0][key] > 0:
+        market.match(100 * error / pair[0][key], 0, key + " pp")
+
+
+def check_paired_errors(errors, days, pair):
+    """Accumulate only independently checked residuals, never partial cabinet sales."""
+    for key in ("GP", "Revenue", "Cost", "Created", "RawCreated"):
+        daily = [sum(e[key] for e in errors[d] if key in e) for d in days]
+        base, current = daily[:7], daily[7:]
+        for week in (base, current):
+            week.append(sum(week))
+        for a, b in zip(base, current):
+            market.match(a, 0, key)
+            market.match(b, 0, key)
+            check_delta(b - a, key, pair)
 
 
 def sales_by_scheme(daily, days, pair, schemes):
@@ -206,27 +226,7 @@ def sales_by_scheme(daily, days, pair, schemes):
         if row["FactRows"]:
             by_day[scheme, day].append(row)
 
-    def contribution(a, b, key):
-        if (a or b) and pair[0][key] > 0:
-            delta = (b[key] if b else 0) - (a[key] if a else 0)
-            return rounded(100 * delta / pair[0][key])
-
-    result = {}
-    for scheme in schemes:
-        batches = [by_day[scheme, d] for d in days]
-        observations = [market.aggregate(rows, TRACE_SALES) if rows else None for rows in batches]
-        weeks = [[r for r in week if r] for week in (observations[:7], observations[7:])]
-        values = [market.aggregate(week, TRACE_SALES) if week else None for week in weeks]
-        rates = sales_metrics(values)
-        result[scheme] = dict(
-            source_counts=list(map(len, batches)),
-            daily_qty=[float(r["Qty"]) if r else None for r in observations],
-            daily_gp_contribution_pp=[contribution(a, b, "GP") for a, b in zip(observations[:7], observations[7:])],
-            qty=[float(r["Qty"]) if r else None for r in values], qty_growth_pct=rates["qty_growth_pct"],
-            revenue_growth_pct=rates["revenue_growth_pct"], gp_growth_pct=rates["gp_growth_pct"],
-            average_price_growth_pct=rates["unit_revenue_growth_pct"], unit_gp_growth_pct=rates["unit_gp_growth_pct"],
-            revenue_contribution_pp=contribution(*values, "Revenue"), gp_contribution_pp=contribution(*values, "GP"))
-    return result
+    return {s: market.sales_source([by_day[s, d] for d in days], pair) for s in schemes}
 
 
 def reconcile_trace(parts, totals, fields, days, pair, pinned):
@@ -254,14 +254,9 @@ def reconcile_trace(parts, totals, fields, days, pair, pinned):
             weekly[sku].append(market.aggregate(expected, fields))
             daily = [residual(a, b) for a, b in zip(actual, expected)]
             errors.append([*daily, residual(market.aggregate(actual, fields), weekly[sku][-1])])
-        # A cent on opposite sides of the comparison can become two cents
-        # in the delta, or many percentage points on a small market base.
         for a, b in zip(*errors):
             for k in measures:
-                difference = b[k] - a[k]
-                market.match(difference, 0, k)
-                if pair[0][k] > 0:
-                    market.match(100 * difference / pair[0][k], 0, k + " pp")
+                check_delta(b[k] - a[k], k, pair)
     return weekly
 
 
@@ -280,8 +275,14 @@ def trace_sources(groups, days, pair, scope, pinned):
             sales[day, code, sku].append(row)
         if row["FunnelRows"]:
             funnel[day, code, sku].append(row)
+    paired_errors = defaultdict(list)
     for key, rows in cabinets.items():
-        reconcile_cabinet(rows, groups["day"].get(key))
+        errors = reconcile_cabinet(rows, groups["day"].get(key))
+        day, _, cabinet = key
+        if scope[:2] == market.ECOM_YD and cabinet in market.ECOM_YD_MEMBERS:
+            paired_errors[day].append(errors)
+    if paired_errors:
+        check_paired_errors(paired_errors, days, pair)
     control = {k: v for k, v in groups["item"].items() if k[2] in pinned}
     for row in groups["trace_total"].values():
         market.validate_funnel(row, "trace_total")

@@ -18,7 +18,7 @@ const cabinet = {
 const market = {
   tool: "weekly_market", command: [...python, "analytics.weekly_market"],
   files: [...commonFiles, "analytics/market_dax.py", "analytics/seasonality.py", "analytics/weekly_market.py"],
-  stages: ["market"], steps: ["reconcile", "coverage", "history"], defaultMode: "percent_only",
+  stages: ["market"], steps: ["reconcile", "coverage", "history"], defaultMode: "full",
 }
 const marketItems = {
   ...market, tool: "weekly_market_items", command: [...python, "analytics.market_items"],
@@ -42,6 +42,8 @@ const series = n => v => Array.isArray(v) && v.length === n && v.every(scalar)
 const pair = series(2)
 const week = series(7)
 const fortnight = series(14)
+const period = w => Array.isArray(w) && w.length === 2 &&
+  w.every(d => typeof d === "string" && /^\d{4}-\d\d-\d\d$/.test(d))
 const exact = (obj, fields) => obj && Object.keys(obj).length === Object.keys(fields).length &&
   Object.entries(fields).every(([k, valid]) => valid(obj[k]))
 const schemes = values => Array.isArray(values) && values.length <= 4 && new Set(values).size === values.length &&
@@ -84,21 +86,50 @@ function validMarketChecks(checks, drill, trace) {
 const sourceCounts = v => fortnight(v) && v.every(count)
 
 function validCreatedSources({ created_by_scheme: sources, scope }, item = false) {
-  const expected = scope?.channel === "CL" && scope.market === "YD" ? ["C&C", "express"] : scope?.schemes
-  if (!sources || !schemes(expected) || !expected.length || Object.keys(sources).length !== expected.length) return false
+  if (!sources || !schemes(scope?.schemes) || !scope.schemes.length) return false
+  let expected = scope.schemes
+  if (scope.market === "YD") {
+    expected = scope.channel === "CL" ? ["C&C", "express"] : [...expected, "FBO+FBS"]
+  }
+  if (Object.keys(sources).length !== expected.length) return false
+  const counts = (s, v) => sourceCounts(v) && (s !== "FBO+FBS" || v.every(n => n <= 1))
   return expected.every(s => exact(sources[s], {
-    source_counts: sourceCounts,
-    ...(item ? { funnel_source_counts: v => sourceCounts(v) && v.every((n, i) => n >= sources[s].source_counts[i]) } : {}),
+    source_counts: v => counts(s, v),
+    ...(s === "FBO+FBS" ? { paired_sales: v => validSalesSource(v) && v.source_counts.every(n => n <= 2) } : {}),
+    ...(item ? { funnel_source_counts: v => counts(s, v) && v.every((n, i) => n >= sources[s].source_counts[i]) } : {}),
     ordered_qty: pair, daily_ordered_qty: fortnight, ordered_qty_growth_pct: scalar,
     created_unit_growth_pct: scalar, created_growth_pct: scalar, created_contribution_pp: scalar,
     daily_created_growth_pct: week, daily_created_contribution_pp: week,
   }))
 }
 
+function validMarketSummary({ periods, version_checked, rules, limits, totals }, mode, cards) {
+  if (!Array.isArray(periods) || periods.length !== 2 || !periods.every(period) ||
+      typeof version_checked !== "boolean" || !Array.isArray(limits) || !limits.every(s => typeof s === "string") ||
+      !rules || !Object.keys(rules).length || !Object.entries(rules).every(([id, value]) =>
+        cards.includes(`knowledge/cards/${id}.md`) && typeof value === "string" &&
+        (mode === "full" || ["confirmed", "verified", "detected"].includes(value)))) return false
+  const fields = {
+    qty: pair, qty_growth_pct: scalar, delta_qty: scalar, markup_pct: pair, markup_change_pp: scalar,
+    gp_minus_revenue_growth_pp: scalar, unit_gp_growth_pct: scalar,
+  }
+  for (const k of ["revenue", "created_revenue", "gp", "average_price"]) {
+    fields[k + "_growth_pct"] = scalar
+    fields["delta_" + k + "_sign"] = v => [null, -1, 0, 1].includes(v)
+    if (mode === "full") {
+      fields[k] = pair
+      fields["delta_" + k] = scalar
+    }
+  }
+  return exact(totals, fields)
+}
+
 function validMarketProfiles({ seasonality, macro, totals }, mode) {
   if (!seasonality || Object.keys(seasonality).length !== 3 ||
-      !Array.isArray(macro?.profiles) || !macro.count || macro.count !== macro.profiles.length) return false
-  if (!scalar(totals?.unit_gp_growth_pct) || !scalar(totals.gp_growth_pct)) return false
+      !Array.isArray(macro?.profiles) || !macro.count || macro.count !== macro.profiles.length ||
+      Object.keys(macro).length !== (macro.profile_fields === undefined ? 6 : 7) ||
+      !count(macro.selected) || macro.selected > macro.count || !scalar(macro.share) ||
+      !Number.isFinite(macro.target)) return false
   const flow = macro.gp_bridge
   if (totals.gp_growth_pct === null) {
     if (flow !== null) return false
@@ -112,15 +143,18 @@ function validMarketProfiles({ seasonality, macro, totals }, mode) {
     gp_growth_contribution_pp: scalar, revenue_growth_contribution_pp: scalar,
     growth_gap_contribution_pp: scalar, gp_minus_revenue_growth_pp: scalar,
   }
-  if (mode === "full") Object.assign(profile, { gp: pair, revenue: pair, delta_gp: scalar, delta_revenue: scalar })
+  if (mode === "full") Object.assign(profile, {
+    name: v => v === null || (typeof v === "string" && v.length > 0 && [...v].length <= 150 &&
+      v === v.trim() && !/[\p{C}\p{Zl}\p{Zp}]/u.test(v)),
+    gp: pair, revenue: pair, delta_gp: scalar, delta_revenue: scalar,
+  })
   for (const label of ["weekdays", "calendar", "trend"]) {
     const ref = seasonality[label]
     if (!Array.isArray(ref?.days) || !Array.isArray(ref.periods)) return false
     const trend = label === "trend"
     const n = ref.status === "calendar_mismatch" ? 0 : trend ? 4 : 2
     if (ref.days.length !== n || ref.periods.length !== n || !ref.days.every(d => count(d) && d <= 7) ||
-        !ref.periods.every(w => Array.isArray(w) && w.length === 2 &&
-          w.every(d => typeof d === "string" && /^\d{4}-\d\d-\d\d$/.test(d)))) return false
+        !ref.periods.every(period)) return false
     if (!n || ref.days.some(d => d < 7)) {
       if (Object.keys(ref).length !== 3 || (n && ref.status !== "incomplete")) return false
       continue
@@ -151,14 +185,18 @@ function validMarketProfiles({ seasonality, macro, totals }, mode) {
     macro.profiles.every(p => Array.isArray(p) && p.length === keys.length && keys.every((k, i) => profile[k](p[i])))
 }
 
-function validSalesSources(sources, expected) {
-  if (!sources || !schemes(expected) || !expected.length || Object.keys(sources).length !== expected.length) return false
-  return expected.every(s => exact(sources[s], {
+function validSalesSource(value) {
+  return exact(value, {
     source_counts: sourceCounts, daily_qty: fortnight, daily_gp_contribution_pp: week,
     qty: pair, qty_growth_pct: scalar, revenue_growth_pct: scalar, gp_growth_pct: scalar,
     average_price_growth_pct: scalar, unit_gp_growth_pct: scalar,
     revenue_contribution_pp: scalar, gp_contribution_pp: scalar,
-  }))
+  })
+}
+
+function validSalesSources(sources, expected) {
+  if (!sources || !schemes(expected) || !expected.length || Object.keys(sources).length !== expected.length) return false
+  return expected.every(s => validSalesSource(sources[s]))
 }
 
 function validItemPage({ item_profiles: page, scope, row_counts: counts }, input, mode) {
@@ -250,6 +288,62 @@ function validFunnelChecks(checks, totalsOnly) {
     (totalsOnly ? [...days, ...sources, ...lists].every(k => w[k] === null)
       : days.every(k => count(w[k]) && w[k] <= 7) && sources.every(k => count(w[k]) && w[k] <= 10000) &&
         lists.every(k => schemes(w[k]))))
+}
+
+// External diagnostics may identify checks and query parts, never arbitrary cell text.
+const marketReasons = new Set([
+  "MCP: ошибка источника", "MCP: ответ усечён", "MCP: ответ усечён или полнота неизвестна",
+  "MCP: другой источник", "MCP: нет заголовков", "MCP: неверная схема столбцов",
+  "MCP: неверная ширина строки", "MCP: нет однозначного ответа", "MCP: представления ответа не совпадают",
+  "MCP: неверный формат ответа", "Проверьте формат ответа MCP.", "Неверная таблица измерения",
+  "Проверьте канал, маркетплейс, дату и режим. Дополнительные фильтры запрещены.",
+  "Проверьте срез, дату, режим, коды МАКРО и товаров. Для товаров по схемам нужно нулевое смещение.",
+  "Указатель базы знаний устарел", "Не хватает обязательных правил", "Проверьте карточки и указатель.",
+  "Не сошлась сверка товаров.", "Не сошлась сверка истории.", "Не сошлась сверка покрытия МАКРО.",
+  "Не удалось сверить обзор.", "Проверка не пройдена. См. этап сверки.",
+  "Некорректная версия данных", "Изменился канал или маркетплейс", "Неизвестная часть ответа",
+  "Не подтверждены все схемы площадки с непустыми кабинетами. По воронке доступны только признаки недельных итогов.",
+  "Для CL YD не подтверждены четыре разных кабинета по одному на схему. По воронке доступны только признаки недельных итогов.",
+  "Лишний фильтр кабинета или схемы", "Лишний фильтр МАКРО", "Лишнее название МАКРО",
+  "Неверный тип названия МАКРО", "Лишний фильтр товара", "В детализации есть незапрошенный МАКРО",
+  "В разрезе схем есть незапрошенный товар", "Недостаточно покрытия снижений валовой прибыли",
+  "Неверная доля снижений валовой прибыли", "Невязка МАКРО: разрыв темпов роста валовой прибыли и оборота: детализация расходится с контролем",
+  "Нужны два итога с верными датами", "Кабинет вне справочника среза", "Нужны все дни продаж и МАКРО",
+  "Нет подтверждения продаж по схеме за одну из недель", "Не все дни продаж подтверждены",
+  "Неполный факт МАКРО", "Нет строк источника за день", "Некорректный МАКРО", "Некорректный ключ товара",
+  "Нет результата ISEMPTY для воронки в части total", "Воронка общая МП: ISEMPTY сообщает о пустом срезе в части total",
+  "Проверьте QtyWithoutAmountRows: нужен нулевой счётчик строк со штуками без суммы",
+  "Воронка общая МП: не все дни подтверждены по FunnelRows", "Воронка общая МП: не все дни подтверждены по CreatedRows",
+  "Не сходятся вклады схем в изменение созданного оборота площадки",
+  "ЕКОМ YD: нулевая строка парного FBS не подтверждает день воронки.",
+  "ЕКОМ YD: неверная схема участника общей воронки",
+  "ЕКОМ YD: ненулевая воронка на парном кабинете FBS. Проверьте привязку.",
+  "История: пустой набор строк при сверке", "История: разные даты итогов, кабинетов и МАКРО",
+  "Выбранный МАКРО отсутствует в факте площадки", "Неполный состав дней выбранных МАКРО",
+  "Товар относится к разным МАКРО", "Состав дней товаров расходится с МАКРО",
+  "Не сходится изменение валовой прибыли на единицу", "Кабинет товара отсутствует в дневном срезе",
+  "Слишком много операций товара в кабинете", "Состав строк воронки товара противоречит срезу кабинета",
+  "Дни продаж или воронки товара не совпадают с контролем", "МАКРО товара расходится с фактом",
+  "Запрошенный товар отсутствует в факте выбранных МАКРО", "Нет товаров по указанному смещению",
+  "Размер сводки всех МАКРО и запрошенных товаров превышает лимит инструмента.",
+])
+
+function validMarketReason(reason) {
+  if (marketReasons.has(reason)) return true
+  const field = reason.match(/^(?:Невязка (?:МАКРО )?|Неверное поле |Нет контроля |Нет меры |Ожидался пустой результат )([A-Za-z]+)(?:(?: pp)?: детализация расходится с контролем| \([a-z:]+\))?$/)
+  if (field) return /^(?:Raw)?(?:Revenue|GP|Created|Cost|Qty|OrderedQty)$|^(?:FactRows|CompleteRows|FunnelRows|CreatedRows|BlankCreatedRows|OrderedRows|PairedRows|QtyWithoutAmountRows|FunnelEmpty|Markup|Price)$/.test(field[1])
+  if (/^Отклонены ключи: (?:(?:кабинет|схема) \((?:scope|day)\)(?:, |\. )){1,4}По воронке доступны только признаки недельных итогов\.$/.test(reason) ||
+      /^CL YD: (?:ненулевой созданный оборот|ненулевое количество заказанных штук) на (?:DBS|FBS)\. Проверьте привязку воронки\.$/.test(reason)) return true
+  const part = reason.match(/^(.+) в части (?:scope|total|day|macro|hist (?:total|day|macro)|detail|item|trace(?: total)?)(?: \((?:str|int|float|bool|dict|list)\)|: проверьте дату и время в календаре)?$/)
+  return part && [
+    "Дубликат", "Пустой DayKey", "Неверный формат DayKey", "DayKey вне заданных недель", "Лишний DayKey",
+    "Лишнее значение", "Лишний признак ключа", "Неверная схема", "Неверный кабинет", "История: неполный факт",
+    "Нет подтверждения строк продаж FactRows", "Проверьте счётчики продаж FactRows и CompleteRows", "Неполные меры продаж",
+    "Воронка общая МП: отсутствует счётчик FunnelRows", "Воронка общая МП: не сходятся FunnelRows, CreatedRows и BlankCreatedRows",
+    "Не сходятся OrderedRows, PairedRows и CreatedRows", "Не сходятся OrderedQty, RawOrderedQty и OrderedRows",
+    "Заказанные штуки без совместно заполненной суммы", "Нет заполненных сумм для Created и RawCreated",
+    "При заполненном CreatedRows нужны Created и RawCreated",
+  ].includes(part[1])
 }
 
 async function cardPaths(root, files) {
@@ -356,7 +450,8 @@ async function run(spec, root, input, context, source, authorize) {
           if (mode === "percent_only" || isMarket) {
             if (![...stages, ...spec.steps, "output", "input", "knowledge"].includes(step)) break
             // Do not forward arbitrary numerical diagnostics from a stale or damaged worker.
-            const safe = typeof reason === "string" && /^[\p{L} ,.:()−-]+$/u.test(reason)
+            const safe = typeof reason === "string" && reason.length <= 256 && /^[\p{L} ,.:()−-]+$/u.test(reason) &&
+              (!isMarket || mode === "full" || validMarketReason(reason))
               ? reason : "Проверка не пройдена. См. этап, типы полей и результаты сверки."
             if (isMarket) {
               const result = { ...blocked(step, safe), row_counts }
@@ -371,6 +466,7 @@ async function run(spec, root, input, context, source, authorize) {
                     !validFunnelChecks(checks, scope !== undefined)) break
                 result.funnel_checks = checks
               }
+              if (Buffer.byteLength(JSON.stringify(result)) > 48 * 1024) break
               return result
             }
             return { ...blocked(step, safe), row_counts, numeric_formats, gp_checks }
@@ -379,7 +475,8 @@ async function run(spec, root, input, context, source, authorize) {
         }
         if (msg.result.status !== "PRELIMINARY" || audit.length !== stages.length) break
         if (isMarket) {
-          if (!validMarketScope(msg.result.scope, input) || !validMarketChecks(msg.result.checks, drill, trace)) break
+          if (!validMarketScope(msg.result.scope, input) || !validMarketChecks(msg.result.checks, drill, trace) ||
+              !validMarketSummary(msg.result, mode, cards)) break
           if (drill && !validItemPage(msg.result, input, mode)) break
           const keys = drill ? [...marketKeys, "item_profiles"] : marketKeys
           if (Object.keys(msg.result).some(key => !keys.includes(key)) ||

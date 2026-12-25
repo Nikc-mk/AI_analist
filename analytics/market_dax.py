@@ -6,6 +6,7 @@ from .weekly_dax import DAY, DIMS, ITEM, MACRO, MEASURES, SOURCE_COLUMNS, period
 
 
 LIMIT = 10000
+DEFAULT_MODE = "full"
 SALES = ("Revenue", "GP", "Qty", "Cost")
 MACRO_FIELDS = ("Revenue", "GP", "FactRows", "RawRevenue", "RawGP")
 ORDER_FIELDS = ("OrderedQty", "RawOrderedQty", "OrderedRows", "PairedRows")
@@ -21,7 +22,8 @@ DRILL_FIELDS = {**FIELDS, "detail": DETAIL_FIELDS, "item": DETAIL_FIELDS}
 TRACE_FIELDS = {**DRILL_FIELDS, "trace_total": FUNNEL_FIELDS, "trace": DAY_FIELDS}
 DAY_KEY = "DayKey"
 KEY_FLAGS = ("SchemeBlank", "CabinetBlank")
-COLUMNS = ("Kind", *DIMS, DAY_KEY, MACRO, *TOTAL_FIELDS, *KEY_FLAGS)
+MACRO_NAME = "МАКРО название"
+COLUMNS = ("Kind", *DIMS, DAY_KEY, MACRO, *TOTAL_FIELDS, *KEY_FLAGS, MACRO_NAME)
 
 
 def parameters(request, *, drill=False):
@@ -42,7 +44,7 @@ def parameters(request, *, drill=False):
             if (offset or not isinstance(ids, list) or not 1 <= len(ids) <= 3 or not all(map(valid_name, ids))
                     or len(set(ids)) != len(ids)):
                 raise ValueError
-    if request.get("output_mode", "percent_only") not in ("percent_only", "full"):
+    if request.get("output_mode", DEFAULT_MODE) not in ("percent_only", "full"):
         raise ValueError
     channel, market = request["channel"], request["market"]
     return (channel, market, allowed_schemes(channel, market)), period_days(request["end_date"])
@@ -143,6 +145,10 @@ def query(scope, days, codes=(), ids=()):
         # UNION matches by position. Keep a single ordered schema, with BLANK
         # placeholders outside SUMMARIZECOLUMNS so they cannot create empty groups.
         values = {"Kind": f'"{kind}"', **fields}
+        if kind == "macro":
+            # Context transition uses the already grouped code. A label must
+            # neither split the fact nor populate otherwise empty groups.
+            values[MACRO_NAME] = f"CALCULATE(SELECTEDVALUE('Справочник товар'[{MACRO_NAME}]))"
         if kind in ("scope", "day", "hist_day", "trace"):
             # Observe the actual dimension keys before UNION and serialization.
             for flag, key in zip(KEY_FLAGS, DIMS[2:], strict=True):

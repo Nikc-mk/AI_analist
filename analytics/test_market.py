@@ -13,7 +13,8 @@ COLUMNS = ("Kind", "Канал", "Маркетплейс", "Схема рабо�
            "Revenue", "GP", "Qty", "Cost", "Created", "FactRows", "CompleteRows", "FunnelRows",
            "CreatedRows", "RawCreated", "BlankCreatedRows", "RawRevenue", "RawGP", "RawQty", "RawCost",
            "Markup", "Price", "FunnelEmpty", "QtyWithoutAmountRows",
-            "SchemeBlank", "CabinetBlank", "OrderedQty", "RawOrderedQty", "OrderedRows", "PairedRows")
+           "SchemeBlank", "CabinetBlank", "OrderedQty", "RawOrderedQty", "OrderedRows", "PairedRows",
+           "МАКРО название")
 
 
 def fixture(end_date=date(2026, 12, 20)):
@@ -47,7 +48,8 @@ def fixture(end_date=date(2026, 12, 20)):
                 **{"Схема работы": scheme, "Кабинет": cabinet})
             for key, r, g in [("A", rev-40, 8 if w else 20), ("B", 25, 20 if w else 5),
                               ("new" if w else None, 15, 5)]:
-                add("macro", d, **{"МАКРО код": key}, Revenue=r, GP=g, RawRevenue=r, RawGP=g, FactRows=1)
+                add("macro", d, **{"МАКРО код": key, "МАКРО название": "Категория А" if key == "A" else None},
+                    Revenue=r, GP=g, RawRevenue=r, RawGP=g, FactRows=1)
     return dict(columns=[f"[{c}]" for c in COLUMNS], rows=rows, row_count=len(rows),
                 truncated=False, data_version="private-version")
 
@@ -255,6 +257,7 @@ class Market(unittest.TestCase):
                 self.assertEqual("feedback_qty" in missing, m != "WB")
                 self.assertIn("FUN-02", result["rules"])
                 self.assertEqual("CL-YD-001" in result["rules"], (c, m) == ("CL", "YD"))
+                self.assertEqual("ECOM-YD-001" in result["rules"], (c, m) == ("ЕКОМ", "YD"))
                 self.assertTrue({"WEEK-01", "GP-01", "FUN-01", "SALES-01"} <= result["rules"].keys())
                 self.assertNotIn("ADS-02", result["rules"])
                 self.assertEqual(len(self.calls), 1)
@@ -706,9 +709,29 @@ class Market(unittest.TestCase):
         self.assertEqual(totals["created_revenue"], [875, 1050])
         self.assertEqual(totals["revenue"], [700, 1050])
 
-    def test_default_does_not_report_any_monetary_field(self):
+    def test_default_full_uses_a_label_without_splitting_macro_totals(self):
         r = self.run_case()
+        self.assertEqual(r["status"], "PRELIMINARY", r.get("reason"))
+        self.assertEqual(r, self.run_case(output_mode="full"))
+        self.assertEqual(r["totals"]["gp"], [210, 231])
+        labels = {p["key"]: p["name"] for p in r["macro"]["profiles"]}
+        self.assertEqual(labels, {None: None, "A": "Категория А", "B": None, "new": None})
+        q = self.calls[0][1]
+        self.assertEqual(q.count("CALCULATE(SELECTEDVALUE('Справочник товар'[МАКРО название]))"), 1)
+        self.assertNotIn("'Справочник товар'[МАКРО название]", q.split("RETURN\nUNION(")[0])
+        data = fixture()
+        update(rows(data, "macro")[0], **{"МАКРО название": "Другая категория"})
+        conflict = self.run_case(data)
+        self.assertEqual(conflict["totals"], r["totals"])
+        self.assertIsNone(next(p["name"] for p in conflict["macro"]["profiles"] if p["key"] == "A"))
+        data["rows"].reverse()
+        self.assertEqual(self.run_case(data), conflict)
+
+    def test_percent_only_does_not_report_names_or_monetary_fields(self):
+        r = self.run_case(output_mode="percent_only")
         self.assertEqual(r["output_mode"], "percent_only")
+        self.assertNotIn("Категория А", json.dumps(r, ensure_ascii=False))
+        self.assertTrue(all("name" not in p for p in r["macro"]["profiles"]))
         self.assertNotRegex(json.dumps(r), r'cab-a|private-version|"(rows|revenue|gp|cost|average_price|created_revenue|delta_gp|delta_revenue|delta_created_revenue|delta_average_price|declines|offsets|checked_facts)"\s*:')
         self.assertEqual(r["macro"]["profiles"][0]["delta_gp_sign"], -1)
 
@@ -731,7 +754,7 @@ class Market(unittest.TestCase):
         card = cards["WEEK-01"]
         cards[card.id] = replace(card, body=card.body + "\nПример: 12 345 ₽.")
         with patch.object(knowledge, "load", return_value=cards):
-            r = self.run_case()
+            r = self.run_case(output_mode="percent_only")
         self.assertEqual(r["rules"]["WEEK-01"], "confirmed")
         self.assertNotIn("12 345", json.dumps(r, ensure_ascii=False))
 
@@ -754,6 +777,72 @@ class Market(unittest.TestCase):
             data["rows"].append(other)
             data["row_count"] += 1
         self.assertIn("продаж по схеме",self.run_case(data)["reason"])
+
+    def test_ecom_yd_warns_per_missing_week_without_weakening_day_and_total_controls(self):
+        data = fixture()
+        for r in data["rows"]:
+            r[1] = "ЕКОМ"
+            r[3] = {"C&C": "FBO", "express": "FBP"}.get(r[3], r[3])
+            if r[0] == "day" and (r[3] == "DBS" or r[3] == "FBP" and r[5] > 20261213):
+                r[3:5] = ["FBS", "cab-c"]
+        result = self.run_case(data, channel="ЕКОМ")
+        self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+        sales = result["scope"]["sales_cabinets_by_scheme"]
+        self.assertEqual(sales["DBS"], [0, 0])
+        self.assertEqual(sales["FBP"], [1, 0])
+        self.assertEqual(result["totals"]["gp"], [210, 231])
+        warnings = [s for s in result["limits"] if "нет учтённых операций" in s]
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("2026-12-07", warnings[0])
+        self.assertIn("DBS", warnings[0])
+        self.assertNotIn("FBP", warnings[0])
+        self.assertIn("2026-12-14", warnings[1])
+        self.assertIn("DBS, FBP", warnings[1])
+        # A missing scheme in the directory is different from an inactive one.
+        incomplete = [r for r in data["rows"] if r[3] != "DBS"]
+        self.assert_blocked(data | dict(rows=incomplete, row_count=len(incomplete)), channel="ЕКОМ")
+        bad = rows(data, "day")[0]
+        update(bad, GP=999)
+        self.assert_blocked(data, channel="ЕКОМ")
+        data["rows"] = [r for r in data["rows"] if r[0] != "day" or r[5] != bad[5]]
+        data["row_count"] = len(data["rows"])
+        self.assert_blocked(data, channel="ЕКОМ")
+
+    def test_only_the_shared_fbo_can_confirm_a_zero_day_for_the_pair(self):
+        data = fixture()
+        for r in data["rows"]:
+            r[1] = "ЕКОМ"
+            r[3] = {"C&C": "FBO", "express": "FBP"}.get(r[3], r[3])
+            if r[3] in ("FBO", "FBS"):
+                r[4] = "YD ECOM " + r[3]
+        for day in rows(data, "day", Кабинет="YD ECOM FBO"):
+            update(day, Created=1, RawCreated=1)
+        for total in rows(data, "total"):
+            update(total, Created=7, RawCreated=7)
+        opts = dict(channel="ЕКОМ", output_mode="percent_only")
+        # No independent FBS, FBP or DBS funnel. The contribution check still applies.
+        current = rows(data, "total")[1]
+        update(current, Created=7.01, RawCreated=7.01)
+        self.assert_blocked(data, **opts)
+        fbo, fbs = rows(data, "day", DayKey=20261220)
+        update(current, Created=6, RawCreated=6)
+        update(fbo, Created=0, RawCreated=0)
+        self.assertEqual(self.run_case(data, **opts)["status"], "PRELIMINARY")
+        update(fbs, Created=0, RawCreated=0, CreatedRows=1, FunnelRows=1)
+        update(current, CreatedRows=8, FunnelRows=8)
+        self.assertEqual(self.run_case(data, **opts)["status"], "PRELIMINARY")
+        for r in (fbs, current):
+            update(r, OrderedQty=1, RawOrderedQty=1, OrderedRows=1, PairedRows=1)
+        misplaced = self.run_case(data, **opts)
+        self.assertEqual(misplaced["status"], "BLOCKED")
+        self.assertIn("FBS", misplaced["reason"])
+        for r in (fbs, current):
+            update(r, OrderedQty=0, RawOrderedQty=0)
+        update(fbo, Created=None, RawCreated=None, CreatedRows=None, FunnelRows=None)
+        update(current, CreatedRows=7, FunnelRows=7)
+        missing = self.run_case(data, **opts)
+        self.assertEqual(missing["status"], "BLOCKED")
+        self.assertIn("не подтверждает день", missing["reason"])
 
     def test_central_created_turnover_cannot_be_split_across_cl_yd_cabinets(self):
         data = fixture()
@@ -812,7 +901,7 @@ class Market(unittest.TestCase):
             with self.subTest(market=market):
                 data = independent_funnels(fixture(end), market)
                 params = dict(market=market, end_date=end.isoformat())
-                result = self.run_case(data, **params)
+                result = self.run_case(data, output_mode="percent_only", **params)
                 self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
                 self.assertEqual(len(self.calls), 1)
                 self.assertEqual(result["scope"]["cabinet_count"], 2)
@@ -1078,6 +1167,7 @@ class Market(unittest.TestCase):
             decoded = [dict(zip(m["profile_fields"], row, strict=True)) for row in m["profiles"]]
             self.assertEqual(len({p["key"] for p in decoded}), m["count"])
             self.assertEqual("gp" in decoded[0], mode == "full")
+            self.assertEqual("name" in decoded[0], mode == "full")
             self.assertEqual(next(p for p in decoded if p["key"] == "A")["gp_growth_pct"], -60)
             self.assertEqual(next(p for p in decoded if p["key"] == "A")["growth_gap_contribution_pp"], -90)
         for r in rows(data, "macro"):
