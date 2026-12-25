@@ -235,7 +235,7 @@ class Market(unittest.TestCase):
                     self.assertIn(f"UNICHAR({code})",q)
                 totals = q.split("RETURN\nUNION(")[1].split("SELECTCOLUMNS(")[0]
                 self.assertEqual(totals.count("__CabinetFilter"), 2)
-                for part in ("day", "macro"):
+                for part in ("day", "macro", "hist_total", "hist_day", "hist_macro"):
                     section = q.split(f"VAR __{part}Rows = ")[1].split("\n)")[0]
                     self.assertIn("__CabinetFilter", section)
                 for measure in ("Оборот факт API, руб", "Оборот созданный API, руб", "Прибыль валовая факт API, руб",
@@ -284,13 +284,14 @@ class Market(unittest.TestCase):
         self.assertEqual(result["status"], "PRELIMINARY", result)
         self.assertEqual(result["checks"]["days"], 14)
         self.assertEqual(result["totals"]["gp_growth_pct"], 10)
-        self.assertEqual(result["row_counts"], dict(scope=4, total=2, day=28, macro=42))
+        self.assertEqual(result["row_counts"], dict(scope=4, total=2, day=28, macro=42,
+                                                    hist_total=0, hist_day=0, hist_macro=0))
         self.assertEqual(len(self.calls), 1)
         # Inspect the wire schema: synthetic responses alone cannot exercise DAX.
         projections = re.findall(r'"DayKey",\s*(.*?),\s*"МАКРО код",', self.calls[0][1], re.DOTALL)
-        self.assertEqual(len(projections), 5)
+        self.assertEqual(len(projections), 8)
         self.assertEqual(projections[2], "BLANK()")
-        for i in (0, 1, 3, 4):
+        for i in (0, 1, 3, 4, 5, 6, 7):
             source = "MAX('Календарь'[Дата])" if i < 2 else "'Календарь'[Дата]"
             expr = " ".join(projections[i].split())
             self.assertIn("VAR __d = " + source, expr)
@@ -368,7 +369,8 @@ class Market(unittest.TestCase):
         self.assertEqual(result["status"], "BLOCKED")
         self.assertEqual(result["step"], "market")
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(result["row_counts"], dict(scope=0, total=2, day=0, macro=0))
+        self.assertEqual(result["row_counts"], dict(scope=0, total=2, day=0, macro=0,
+                                                    hist_total=0, hist_day=0, hist_macro=0))
         checks = result["scope_checks"]
         self.assertEqual(checks["scope"], dict(rows_scanned=4, schemes=["C&C","DBS","FBS","express"], cabinets=3,
                          scheme_errors={}, cabinet_errors={"dax_blank": 1}))
@@ -387,7 +389,7 @@ class Market(unittest.TestCase):
         self.assertEqual(self.run_case(data), result)
         q = self.calls[0][1]
         for field, flag in (("Схема работы", "SchemeBlank"), ("Кабинет", "CabinetBlank")):
-            self.assertEqual(q.count(f'''"{flag}", IF(ISBLANK('Справочник кабинеты'[{field}]), 1, 0)'''), 2)
+            self.assertEqual(q.count(f'''"{flag}", IF(ISBLANK('Справочник кабинеты'[{field}]), 1, 0)'''), 3)
 
     def test_classify_key_defects_without_repairing_or_publishing_them(self):
         for field, value, issue in [("Кабинет", "", "empty"), ("Кабинет", 9654321, "non_text"),
@@ -446,7 +448,8 @@ class Market(unittest.TestCase):
         self.assertEqual(result["status"], "BLOCKED")
         self.assertEqual(result["step"], "market")
         self.assertIn("ISEMPTY", result["reason"])
-        self.assertEqual(result["row_counts"], dict(scope=4, total=2, day=28, macro=42))
+        self.assertEqual(result["row_counts"], dict(scope=4, total=2, day=28, macro=42,
+                                                    hist_total=0, hist_day=0, hist_macro=0))
         checks = result["funnel_checks"]
         self.assertEqual(checks["base"], dict(empty=True, funnel_rows=None, created_rows=None,
                          blank_created_rows=None, qty_without_amount_rows=0,

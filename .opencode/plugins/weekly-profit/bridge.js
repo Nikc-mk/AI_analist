@@ -17,15 +17,15 @@ const cabinet = {
 }
 const market = {
   tool: "weekly_market", command: [...python, "analytics.weekly_market"],
-  files: [...commonFiles, "analytics/market_dax.py", "analytics/weekly_market.py"],
-  stages: ["market"], steps: ["reconcile", "coverage"], defaultMode: "percent_only",
+  files: [...commonFiles, "analytics/market_dax.py", "analytics/seasonality.py", "analytics/weekly_market.py"],
+  stages: ["market"], steps: ["reconcile", "coverage", "history"], defaultMode: "percent_only",
 }
 const marketItems = {
   ...market, tool: "weekly_market_items", command: [...python, "analytics.market_items"],
   files: [...market.files, "analytics/market_items.py"], steps: [...market.steps, "items"],
 }
 const marketKeys = ["status", "output_mode", "scope", "periods", "totals", "macro", "rules", "limits",
-  "row_counts", "version_checked", "checks", "funnel_checks"]
+  "row_counts", "version_checked", "checks", "funnel_checks", "seasonality"]
 const amounts = new Set(["checked_facts", "gp", "cost", "revenue", "delta_gp", "current_gp", "unit_gp",
   "unit_revenue", "delta_unit_gp", "delta_unit_revenue", "declines", "offsets", "covered", "remaining",
   "macro_declines", "macro_offsets", "created_revenue", "average_price", "delta_created_revenue",
@@ -37,14 +37,66 @@ function hasAmounts(value) {
 }
 
 const count = n => Number.isSafeInteger(n) && n >= 0
+const scalar = v => v === null || Number.isFinite(v)
+const series = n => v => Array.isArray(v) && v.length === n && v.every(scalar)
+const pair = series(2)
+const exact = (obj, fields) => obj && Object.keys(obj).length === Object.keys(fields).length &&
+  Object.entries(fields).every(([k, valid]) => valid(obj[k]))
 const schemes = values => Array.isArray(values) && values.length <= 4 && new Set(values).size === values.length &&
   values.every(s => ["C&C", "DBS", "express", "FBS", "FBO", "FBP"].includes(s))
 
 function validMarketCounts(counts, drill) {
-  const parts = ["scope", "total", "day", "macro"]
+  const parts = ["scope", "total", "day", "macro", "hist_total", "hist_day", "hist_macro"]
   if (drill) parts.push("detail", "item")
   return counts && Object.keys(counts).length === parts.length && parts.every(k => count(counts[k])) &&
     Object.values(counts).reduce((a, b) => a + b, 0) <= 10000
+}
+
+function validMarketProfiles({ seasonality, macro }, mode) {
+  if (!seasonality || Object.keys(seasonality).length !== 3 ||
+      !Array.isArray(macro?.profiles) || !macro.count || macro.count !== macro.profiles.length) return false
+  const profile = {
+    key: k => k === null || typeof k === "string",
+    presence: v => ["both", "only_base", "only_current"].includes(v),
+    in_loss_selection: v => typeof v === "boolean",
+    gp_growth_pct: scalar, revenue_growth_pct: scalar, delta_gp_sign: scalar, delta_revenue_sign: scalar,
+    gp_growth_contribution_pp: scalar, revenue_growth_contribution_pp: scalar,
+    growth_gap_contribution_pp: scalar, gp_minus_revenue_growth_pp: scalar,
+  }
+  if (mode === "full") Object.assign(profile, { gp: pair, revenue: pair, delta_gp: scalar, delta_revenue: scalar })
+  for (const label of ["weekdays", "calendar", "trend"]) {
+    const ref = seasonality[label]
+    if (!Array.isArray(ref?.days) || !Array.isArray(ref.periods)) return false
+    const trend = label === "trend"
+    const n = ref.status === "calendar_mismatch" ? 0 : trend ? 4 : 2
+    if (ref.days.length !== n || ref.periods.length !== n || !ref.days.every(d => count(d) && d <= 7) ||
+        !ref.periods.every(w => Array.isArray(w) && w.length === 2 &&
+          w.every(d => typeof d === "string" && /^\d{4}-\d\d-\d\d$/.test(d)))) return false
+    if (!n || ref.days.some(d => d < 7)) {
+      if (Object.keys(ref).length !== 3 || (n && ref.status !== "incomplete")) return false
+      continue
+    }
+    if (!["observed", "scope_changed"].includes(ref.status)) return false
+    const fields = {}
+    for (const k of ["revenue", "gp"]) {
+      if (trend) fields[k + "_vs_median_pct"] = pair
+      else {
+        fields[k + "_prior_growth_pct"] = scalar
+        fields[k + "_diff_pp"] = scalar
+        fields[k + "_yoy_pct"] = pair
+      }
+    }
+    for (const [k, valid] of Object.entries(fields)) profile[label + "_" + k] = valid
+    if (trend) Object.assign(fields, { revenue_prior_vs_median_pct: series(4), gp_prior_vs_median_pct: series(4) })
+    if (Object.keys(ref).length !== 3 + Object.keys(fields).length ||
+        !Object.entries(fields).every(([k, valid]) => valid(ref[k]))) return false
+  }
+  const keys = macro.profile_fields
+  if (keys === undefined) return macro.profiles.every(p => exact(p, profile))
+  // Compact rows have no keys: validate their schema before accepting their values.
+  return Array.isArray(keys) && keys.length === Object.keys(profile).length && new Set(keys).size === keys.length &&
+    keys.every(k => typeof k === "string" && Object.hasOwn(profile, k)) &&
+    macro.profiles.every(p => Array.isArray(p) && p.length === keys.length && keys.every((k, i) => profile[k](p[i])))
 }
 
 function validItemPage(page, input, mode) {
@@ -57,10 +109,6 @@ function validItemPage(page, input, mode) {
   const end = page.offset + page.shown
   if (page.next_offset !== (end < page.count ? end : null)) return false
   const labels = ["both", "only_base", "only_current"]
-  const pair = v => Array.isArray(v) && v.length === 2 && v.every(n => n === null || Number.isFinite(n))
-  const scalar = v => v === null || Number.isFinite(v)
-  const exact = (obj, fields) => obj && Object.keys(obj).length === Object.keys(fields).length &&
-    Object.entries(fields).every(([k, valid]) => valid(obj[k]))
   const shares = { declines_share_pct: scalar, offsets_share_pct: scalar }
   const metrics = {
     qty: pair, qty_growth_pct: scalar, gp_sign: pair, gp_minus_revenue_growth_pp: scalar,
@@ -245,19 +293,13 @@ async function run(spec, root, input, context, source, authorize) {
         }
         if (msg.result.status !== "PRELIMINARY" || audit.length !== stages.length) break
         if (isMarket) {
-          const { macro, checks } = msg.result
+          const { checks } = msg.result
           if (drill && (checks?.item_totals !== true || !validItemPage(msg.result.item_profiles, input, mode))) break
           const keys = drill ? [...marketKeys, "item_profiles"] : marketKeys
           if (Object.keys(msg.result).some(key => !keys.includes(key)) || checks?.days !== 14 ||
               !validFunnelChecks(msg.result.funnel_checks, false) ||
               checks.direct_measures !== true || checks.ratios !== true || checks.macro_totals !== true ||
-              !Array.isArray(macro?.profiles) || !macro.count || macro.count !== macro.profiles.length) break
-          const fields = macro.profile_fields
-          if (fields !== undefined) {
-            if (!Array.isArray(fields) || !fields.includes("key") ||
-                (mode === "percent_only" && fields.some(k => amounts.has(k))) ||
-                macro.profiles.some(p => !Array.isArray(p) || p.length !== fields.length)) break
-          } else if (macro.profiles.some(p => !p || Array.isArray(p) || !Object.hasOwn(p, "key"))) break
+              !validMarketProfiles(msg.result, mode)) break
           const result = { ...msg.result, source: sourceName, audit }
           if (Buffer.byteLength(JSON.stringify(result)) > 48 * 1024) {
             return blocked("output", "Размер сводки всех МАКРО превышает лимит инструмента.")

@@ -1,4 +1,6 @@
 """One read-only SSAS statement for both weeks and all market controls."""
+from datetime import date, timedelta
+
 from .scope import RETAIL_FILTER, allowed_schemes, valid_name
 from .weekly_dax import DAY, DIMS, ITEM, MACRO, MEASURES, SOURCE_COLUMNS, period_days
 
@@ -10,7 +12,9 @@ DAY_FIELDS = (*SALES, "Created", "FactRows", "CompleteRows", "FunnelRows", "Crea
               "RawCreated", "BlankCreatedRows")
 TOTAL_FIELDS = (*DAY_FIELDS, *("Raw" + k for k in SALES), "Markup", "Price",
                 "FunnelEmpty", "QtyWithoutAmountRows")
-FIELDS = {"scope": (), "total": TOTAL_FIELDS, "day": DAY_FIELDS, "macro": MACRO_FIELDS}
+HISTORY_FIELDS = (*MACRO_FIELDS, "CompleteRows")
+FIELDS = {"scope": (), "total": TOTAL_FIELDS, "day": DAY_FIELDS, "macro": MACRO_FIELDS,
+          "hist_total": HISTORY_FIELDS, "hist_day": HISTORY_FIELDS, "hist_macro": HISTORY_FIELDS}
 DETAIL_FIELDS = (*SALES, "FactRows", "CompleteRows", *("Raw" + k for k in SALES))
 DRILL_FIELDS = {**FIELDS, "detail": DETAIL_FIELDS, "item": DETAIL_FIELDS}
 DAY_KEY = "DayKey"
@@ -35,6 +39,21 @@ def parameters(request, *, drill=False):
         raise ValueError
     channel, market = request["channel"], request["market"]
     return (channel, market, allowed_schemes(channel, market)), period_days(request["end_date"])
+
+
+def comparison_windows(days):
+    """Same weekdays, same calendar dates, and four full weeks preceding the base."""
+    weekdays = tuple(d - timedelta(weeks=52) for d in days)
+    try:
+        calendar = tuple(d.replace(year=d.year-1) for d in days)
+    except ValueError:  # no February 29 on the other side
+        calendar = ()
+    if calendar and (calendar[-1] - calendar[0]).days != 13:
+        calendar = ()  # leap day inserted in the historical interval
+    trend = tuple(days[0] - timedelta(days=i) for i in range(28, 0, -1))
+    # Same lower bound as period_days; DAX DATE also interprets years <1900 as offsets.
+    return {k: dates if dates and dates[0] >= date(1900, 3, 1) else ()
+            for k, dates in (("weekdays", weekdays), ("calendar", calendar), ("trend", trend))}
 
 
 def query(scope, days, codes=()):
@@ -63,20 +82,33 @@ def query(scope, days, codes=()):
         names = ", ".join('"' + code.replace('"', '""') + '"' for code in codes)
         variables.append(f"VAR __Focus = TREATAS({{{names}}}, {dims[MACRO]})")
 
-    def window(i, j):
+    def window(i, j, dates=days):
         def literal(d):
             return f"DATE({d.year}, {d.month}, {d.day})"
-        return f"DATESBETWEEN({dims[DAY]}, {literal(days[i])}, {literal(days[j])})"
+        return f"DATESBETWEEN({dims[DAY]}, {literal(dates[i])}, {literal(dates[j])})"
+
+    periods = comparison_windows(days)
+    # Both year-ago comparisons share most days. Fetch the union exactly once.
+    prior = sorted(set(periods["calendar"]) | set(periods["weekdays"]))
+    history = (window(0, -1, periods["trend"]) if periods["trend"]
+               else f"FILTER(VALUES({dims[DAY]}), FALSE())")
+    if prior:
+        history = f"UNION({window(0, -1, prior)}, {history})"
+    variables.append(f"VAR __HistoryDates = {history}")
 
     counted = '''KEEPFILTERS('Продажи'[order_type] = "Учтенный")'''
-    populated = ", ".join(f"KEEPFILTERS(NOT(ISBLANK('Продажи'[{c}])))" for c in SOURCE_COLUMNS.values())
+
+    def complete(keys):
+        populated = ", ".join(f"KEEPFILTERS(NOT(ISBLANK('Продажи'[{SOURCE_COLUMNS[k]}])))" for k in keys)
+        return f"CALCULATE(COUNTROWS('Продажи'), {counted}, {populated})"
+
     measures = {k: f"[{MEASURES[k]}]" for k in SALES}
     measures.update({f"Raw{k}": f"CALCULATE(SUM('Продажи'[{col}]), {counted})"
                      for k, col in SOURCE_COLUMNS.items()})
     measures.update(Created="[Оборот созданный API, руб]", RawCreated="SUM('Воронка общая МП'[order_amount])",
                     Markup="[Наценка API, %]", Price="[Средняя цена]",
                     FactRows=f"CALCULATE(COUNTROWS('Продажи'), {counted})",
-                    CompleteRows=f"CALCULATE(COUNTROWS('Продажи'), {counted}, {populated})",
+                    CompleteRows=complete(SALES),
                     FunnelRows="COUNTROWS('Воронка общая МП')", CreatedRows="COUNT('Воронка общая МП'[order_amount])",
                     BlankCreatedRows="COUNTBLANK('Воронка общая МП'[order_amount])",
                     # Totals only: a non-blank flag inside SUMMARIZECOLUMNS would create empty groups.
@@ -85,6 +117,9 @@ def query(scope, days, codes=()):
                     QtyWithoutAmountRows="0 + CALCULATE(COUNTROWS('Воронка общая МП'), "
                                          "KEEPFILTERS('Воронка общая МП'[order_qty] <> 0), "
                                          "KEEPFILTERS(ISBLANK('Воронка общая МП'[order_amount])))")
+    # The historical reference needs only the two direct facts. A missing
+    # historical cost or funnel must not change its sample of sales.
+    historical = measures | {"CompleteRows": complete(("Revenue", "GP"))}
 
     def call(name, *args):
         return name + "(\n    " + ",\n    ".join(args) + "\n)"
@@ -93,7 +128,7 @@ def query(scope, days, codes=()):
         # UNION matches by position. Keep a single ordered schema, with BLANK
         # placeholders outside SUMMARIZECOLUMNS so they cannot create empty groups.
         values = {"Kind": f'"{kind}"', **fields}
-        if kind in ("scope", "day"):
+        if kind in ("scope", "day", "hist_day"):
             # Observe the actual dimension keys before UNION and serialization.
             for flag, key in zip(KEY_FLAGS, DIMS[2:], strict=True):
                 values[flag] = f"IF(ISBLANK({fields[key]}), 1, 0)"
@@ -112,14 +147,18 @@ def query(scope, days, codes=()):
     row = call("ROW", *project("total", {**identity, DAY: f"MAX({dims[DAY]})", **measures}))
     branches = [call("CALCULATETABLE", row, *filters, window(i, i + 6)) for i in (0, 7)]
     macro_keys = (*DIMS[:2], DAY, MACRO)
-    breakdowns = {"scope": DIMS, "day": (*DIMS, DAY), "macro": macro_keys}
+    breakdowns = {"scope": DIMS, "day": (*DIMS, DAY), "macro": macro_keys,
+                  "hist_total": (*DIMS[:2], DAY), "hist_day": (*DIMS, DAY), "hist_macro": macro_keys}
     if codes:
         breakdowns.update(detail=macro_keys, item=(*macro_keys, ITEM))
     for kind, keys in breakdowns.items():
         group = {k: dims[k] for k in keys}
         values = {k: f"[__{k}]" for k in parts[kind]}
-        expressions = [f'"__{k}", {measures[k]}' for k in values]
+        source = historical if kind.startswith("hist_") else measures
+        expressions = [f'"__{k}", {source[k]}' for k in values]
         dates = [] if kind == "scope" else [window(0, 13)]
+        if kind.startswith("hist_"):
+            dates = ["__HistoryDates"]
         name = "__" + kind + "Rows"
         # No SUMMARIZECOLUMNS inside CALCULATETABLE: compatible with older 1600 engines.
         selected = roster_filters if kind == "scope" else filters

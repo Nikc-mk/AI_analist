@@ -141,7 +141,7 @@ class MarketItems(unittest.TestCase):
             self.assertEqual(q.count("EVALUATE"), 1)
             self.assertIn('TREATAS({"A", "B""2"}, \'Справочник товар\'[МАКРО код])', q)
             self.assertIn("'Справочник товар'[Товар_Но]", q)
-            self.assertEqual(q.count('"Товар_Но", BLANK()'), 6)
+            self.assertEqual(q.count('"Товар_Но", BLANK()'), 9)
             self.assertNotRegex(q, "Выкупаемость|Рекламн|Остатки|TOPN|ПЛАН код")
             for kind in ("day", "macro", "detail", "item"):
                 section = q.split(f"VAR __{kind}Rows = ")[1].split("\n)")[0]

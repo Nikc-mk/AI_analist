@@ -6,8 +6,12 @@ import { resolve } from "node:path"
 import * as bridge from "../.opencode/plugins/weekly-profit/bridge.js"
 
 const root = resolve(import.meta.dir, "..")
-const [request, table, sparse, items] = JSON.parse(execFileSync("python3", ["-B", "-E", "-s", "-S", "-X", "utf8", "-c",
-  "import json; from analytics.test_market import REQUEST,fixture,sparse_fixture; from analytics.test_market_items import item_fixture; print(json.dumps([REQUEST, fixture(), sparse_fixture(), item_fixture()]))",
+const [request, table, sparse, items, holiday] = JSON.parse(execFileSync("python3", ["-B", "-E", "-s", "-S", "-X", "utf8", "-c",
+  `import json
+from analytics.test_market import REQUEST, fixture, sparse_fixture
+from analytics.test_market_items import item_fixture
+from analytics.test_seasonality import holiday
+print(json.dumps([REQUEST, fixture(), sparse_fixture(), item_fixture(), holiday()]))`,
 ], { cwd: root, encoding: "utf8" }))
 
 function fixture(data = table, tool = bridge.weeklyMarket) {
@@ -75,6 +79,7 @@ test("one Build call returns both weeks and all macros without amounts by defaul
   const result = await run()
   expect(result.status).toBe("PRELIMINARY")
   expect(result.output_mode).toBe("percent_only")
+  expect(result.seasonality.calendar).toMatchObject({ status: "incomplete", days: [0, 0] })
   expect(result.totals).toMatchObject({ revenue_growth_pct: 50, gp_growth_pct: 10, created_revenue_growth_pct: 20,
     average_price_growth_pct: 0, markup_change_pp: -10, qty: [14, 21] })
   expect(JSON.stringify(result)).not.toMatch(/"buyout[^"]*":/)
@@ -84,6 +89,48 @@ test("one Build call returns both weeks and all macros without amounts by defaul
   expect(result.audit).toEqual([{ step: "market", status: "received", max_rows: calls[0].max_rows }])
   expect(actions.map(([action]) => action)).toEqual(["weekly_market", "read", "read", "shell", "ssas_execute_query"])
   expect(JSON.stringify({ result, updates })).not.toMatch(/PRIVATE_|private-version|cab-a|EVALUATE|"(gp|revenue|cost|created_revenue|average_price|delta_gp|delta_revenue|declines|offsets|checked_facts|rows)":/)
+})
+
+test("one statement compares calendar, weekdays and pre-base trend; history errors release no figures", async () => {
+  const data = structuredClone(holiday)
+  const { run, calls, actions } = fixture(data)
+  const input = { end_date: "2027-01-10" }
+  const relative = await run(input)
+  expect(relative).toMatchObject({
+    status: "PRELIMINARY", row_counts: { hist_total: 43, hist_day: 86, hist_macro: 86 },
+    seasonality: {
+      calendar: { status: "observed", gp_prior_growth_pct: -50, gp_diff_pp: 0, gp_yoy_pct: [100, 100] },
+      weekdays: { revenue_diff_pp: -3.85 }, trend: { gp_vs_median_pct: [71.43, -14.29] },
+    },
+  })
+  expect(relative.macro.profiles.find(p => p.key === "A").calendar_gp_diff_pp).toBe(0)
+  expect(calls).toHaveLength(1)
+  expect(actions[1][1]).toContain("analytics/seasonality.py")
+  const full = await run({ ...input, output_mode: "full" })
+  expect(full.seasonality).toEqual(relative.seasonality)
+  expect(calls[0]).toEqual(calls[1])
+  data.rows.find(r => r[0] === "hist_macro")[data.columns.indexOf("[RawGP]")] = 9654321
+  const blocked = await run(input)
+  expect(blocked).toMatchObject({ status: "BLOCKED", step: "history" })
+  expect(blocked).not.toHaveProperty("seasonality")
+  expect(JSON.stringify({ relative, blocked })).not.toMatch(/9654321|private|cab-|"(gp|revenue|RawGP|rows|cost)":/)
+})
+
+test("compact summaries keep all market profiles and their own historical references", async () => {
+  const data = structuredClone(holiday)
+  // Split every current category but A into daily keys. The history still has A and B.
+  let i = 0
+  for (const row of data.rows) {
+    if (row[0] === "macro" && row[6] !== "A") row[6] = `part-${i++}`
+  }
+  const result = await fixture(data).run({ end_date: "2027-01-10", output_mode: "full" })
+  expect(result.status).toBe("PRELIMINARY")
+  const { profile_fields: fields, profiles } = result.macro
+  expect(profiles).toHaveLength(29)
+  expect(fields).toContain("calendar_gp_diff_pp")
+  const a = profiles.find(row => row[fields.indexOf("key")] === "A")
+  expect(a[fields.indexOf("calendar_gp_diff_pp")]).toBe(0)
+  expect(a[fields.indexOf("calendar_gp_yoy_pct")]).toEqual([100, 100])
 })
 
 test("full uses the same statement; private source metadata never enters the summary", async () => {
@@ -263,10 +310,10 @@ test("unexpected diagnostic fields from a damaged market worker never reach the 
     await mkdir(resolve(dir, "knowledge"))
     for (const name of ["knowledge/cards", "knowledge/__init__.py", "knowledge/INDEX.md", "analytics/__init__.py",
       "analytics/weekly.py", "analytics/weekly_dax.py", "analytics/weekly_output.py", "analytics/p1.py",
-      "analytics/scope.py", "analytics/market_dax.py"]) {
+      "analytics/scope.py", "analytics/market_dax.py", "analytics/seasonality.py"]) {
       await cp(resolve(root, name), resolve(dir, name), { recursive: true })
     }
-    const counts = { scope: 0, total: 2, day: 0, macro: 0 }
+    const counts = { scope: 0, total: 2, day: 0, macro: 0, hist_total: 0, hist_day: 0, hist_macro: 0 }
     const checks = (await fixture().run()).funnel_checks
     for (const invalid of [{ row_counts: { ...counts, extra: "PRIVATE_VALUE" } },
       { funnel_checks: { ...checks, base: { ...checks.base, created_schemes: ["PRIVATE_VALUE"] } } },
@@ -283,17 +330,27 @@ test("unexpected diagnostic fields from a damaged market worker never reach the 
     const { run } = fixture(items, bridge.weeklyMarketItems)
     const { source: _, audit, ...verified } = await run(input)
     const page = verified.item_profiles
-    for (const invalid of [
+    const badPages = [
       { ...page, profiles: [{ ...page.profiles[0], unexpected: "PRIVATE_VALUE" }, ...page.profiles.slice(1)] },
       { ...page, shown: 1 }, { ...page, next_offset: 1 }, { ...page, categories: page.categories.slice(1) },
+    ]
+    const history = verified.seasonality
+    const macro = verified.macro
+    for (const invalid of [
+      ...badPages.map(item_profiles => ({ item_profiles })),
+      { seasonality: undefined },
+      { seasonality: { ...history, calendar: { ...history.calendar, gp_yoy_pct: [9654321, null] } } },
+      { seasonality: { ...history, trend: { ...history.trend, raw: "PRIVATE_VALUE" } } },
+      { macro: { ...macro, profiles: macro.profiles.map(p => ({ ...p, calendar_gp_prior: "PRIVATE_VALUE" })) } },
+      { macro: { ...macro, profile_fields: ["key", "prior_gp"], profiles: macro.profiles.map(p => [p.key, 9654321]) } },
     ]) {
-      const out = { result: { ...verified, item_profiles: invalid } }
+      const out = { result: { ...verified, ...invalid } }
       const worker = `import json\nprint(json.dumps(dict(step="market", query="EVALUATE\\nROW(\\"x\\",1)", max_rows=10000)),flush=True)\ninput()\nprint(${JSON.stringify(JSON.stringify(out))})\n`
       await writeFile(resolve(dir, "analytics/market_items.py"), worker)
       const blocked = await bridge.weeklyMarketItems(dir, input, context, source, async () => {})
       expect(blocked).toMatchObject({ status: "BLOCKED", step: "worker" })
       expect(blocked.audit).toHaveLength(1)
-      expect(JSON.stringify(blocked)).not.toContain("PRIVATE_VALUE")
+      expect(JSON.stringify(blocked)).not.toMatch(/PRIVATE_VALUE|9654321/)
     }
   } finally {
     await rm(dir, { recursive: true, force: true })

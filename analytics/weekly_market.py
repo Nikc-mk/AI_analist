@@ -8,7 +8,8 @@ import sys
 import knowledge
 from . import p1
 from .market_dax import (COLUMNS, DAY_KEY, DRILL_FIELDS, FIELDS, KEY_FLAGS, LIMIT, SALES, TOTAL_FIELDS,
-                         parameters, query)
+                         comparison_windows, parameters, query)
+from .seasonality import compare, growth
 from .scope import UNAVAILABLE_FUNNEL, DataVersionError, blank_cabinet, check_version, is_b2b, valid_name
 from .weekly import (Block, Discrepancy, check, exchange,
                      macro_code, numeric_cell, rounded, send, table_rows)
@@ -166,6 +167,7 @@ def split(data, scope, days, counts, diagnostics, codes=()):
     fields = DRILL_FIELDS if codes else FIELDS
     groups = {k: {} for k in fields}
     calendar = {day.strftime("%Y%m%d"): day for day in days}
+    historical = {d.strftime("%Y%m%d"): d for period in comparison_windows(days).values() for d in period}
     columns = {*COLUMNS, ITEM} if codes else set(COLUMNS)
     rows = list(table_rows(data, columns, LIMIT))
     checks, issue = scope_checks(rows, scope)
@@ -176,7 +178,12 @@ def split(data, scope, days, counts, diagnostics, codes=()):
         check(kind in groups, "Неизвестная часть ответа")
         if kind not in ("scope", "day"):
             check((row[DIMS[0]], row[DIMS[1]]) == (channel, market), "Изменился канал или маркетплейс")
-            check(all(row[k] is None for k in KEY_FLAGS), "Лишний признак ключа в части " + kind)
+            if kind == "hist_day":
+                check(not key_issue(row[DIMS[2]], row["SchemeBlank"], scope[2]), "История: неверная схема")
+                check(key_issue(row[DIMS[3]], row["CabinetBlank"]) in (None, "dax_blank", "empty"),
+                      "История: неверный кабинет")
+            else:
+                check(all(row[k] is None for k in KEY_FLAGS), "Лишний признак ключа в части " + kind)
     if issue:
         # An invalid breakdown is never used for aggregation. Only the two
         # independent weekly ROWs can still supply technical observations.
@@ -184,9 +191,9 @@ def split(data, scope, days, counts, diagnostics, codes=()):
     for row in rows:
         kind = row["Kind"]
         scheme, cabinet = row[DIMS[2]], row[DIMS[3]]
-        if kind not in ("scope", "day"):
+        if kind not in ("scope", "day", "hist_day"):
             check(scheme is None and cabinet is None, "Лишний фильтр кабинета или схемы")
-        if kind not in ("macro", "detail", "item"):
+        if kind not in ("macro", "hist_macro", "detail", "item"):
             check(row[MACRO] is None, "Лишний фильтр МАКРО")
         if kind != "item":
             check(row.get(ITEM) is None, "Лишний фильтр товара")
@@ -199,13 +206,13 @@ def split(data, scope, days, counts, diagnostics, codes=()):
             day_key = str(value) if type(value) is int else value
             check(isinstance(day_key, str) and re.fullmatch(r"[0-9]{8}", day_key),
                   f"Неверный формат DayKey в части {kind} ({type(value).__name__})")
-            day = calendar.get(day_key)
+            day = (historical if kind.startswith("hist_") else calendar).get(day_key)
             check(day is not None, f"DayKey вне заданных недель в части {kind}")
-            if kind == "total":
+            if kind in ("total", "hist_total"):
                 key = day
-            elif kind in ("macro", "detail", "item"):
+            elif kind in ("macro", "hist_macro", "detail", "item"):
                 key = (day, macro_code(row))
-                if kind != "macro":
+                if kind in ("detail", "item"):
                     check(key[1] in codes, "В детализации есть незапрошенный МАКРО")
                 if kind == "item":
                     sku = row[ITEM]
@@ -226,7 +233,7 @@ def split(data, scope, days, counts, diagnostics, codes=()):
                 row[name] = value if integer else Decimal(str(value))
         # Check the wire shape even for excluded rows, but never let them
         # supply a day of coverage, a funnel source or any contribution.
-        if kind == "day" and blank_cabinet(cabinet):
+        if kind in ("day", "hist_day") and blank_cabinet(cabinet):
             continue
         groups[kind][key] = row
         counts[kind] += 1
@@ -236,7 +243,8 @@ def split(data, scope, days, counts, diagnostics, codes=()):
         diagnostics["funnel_checks"] = funnel_checks(groups, days, totals_only=True)
         raise Block(issue + ". По воронке доступны только признаки недельных итогов.")
     roster = groups["scope"]
-    check(all((s, c) in roster for _, s, c in groups["day"]), "Кабинет вне справочника среза")
+    check(all((s, c) in roster for kind in ("day", "hist_day") for _, s, c in groups[kind]),
+          "Кабинет вне справочника среза")
     return groups
 
 
@@ -333,11 +341,6 @@ def controls(groups, scope, days):
     return pair, macros, info
 
 
-def growth(a, b):
-    if a is not None and a > 0 and b is not None:
-        return 100 * (b - a) / a
-
-
 def sign(value):
     return (value > 0) - (value < 0) if value is not None else None
 
@@ -427,7 +430,7 @@ def profiles(pair, parts, full, *, control=None):
                 profiles=details)
 
 
-def bounded(result):
+def bounded(result, cards):
     """Keep every macro. Only the already verified item profiles can be paged."""
     budget = MAX_BYTES - 512  # reserve the single audit entry and source added by the bridge
     page = result.get("item_profiles")
@@ -449,6 +452,9 @@ def bounded(result):
         macro["profile_fields"] = keys
         macro["profiles"] = [[p[k] for k in keys] for p in macro["profiles"]]
         result["limits"].append("В каждом профиле МАКРО значения идут в порядке macro.profile_fields.")
+        if result["output_mode"] == "full" and not fits():
+            result["rules"] = {key: cards[key].status for key in result["rules"]}
+            result["limits"].append("Тексты правил не поместились. Прочти карточки по ID в knowledge/cards.")
         while not fits():
             check(page and page["shown"] > 1, "Размер сводки всех МАКРО превышает лимит инструмента.")
             page["profiles"].pop()
@@ -500,19 +506,23 @@ def investigate(request, fetch, *, item_analysis=None):
         pair, macros, info = controls(groups, scope, days)
         step = "coverage"
         macro = profiles(pair, macros, full)
+        step = "history"
+        seasonality = compare(groups, days, pair, macros, macro["profiles"])
         step = "output"
         result = dict(status="PRELIMINARY", output_mode=mode, scope=info, row_counts=counts,
                       funnel_checks=funnel_checks(groups, days),
                       version_checked=data.get("data_version") is not None,
                       periods=[[str(days[i]), str(days[i+6])] for i in (0, 7)],
                       checks=dict(days=14, direct_measures=True, ratios=True, macro_totals=True),
-                      totals=overview(pair, full), macro=macro, rules=rules,
+                      totals=overview(pair, full), macro=macro, rules=rules, seasonality=seasonality,
                       limits=["Сверка предварительная. Закрытие недель и допуск не подтверждены.",
                               "Один запрос. Не смешивай запуски.",
                               p1.PROFIT_LABEL_NOTE,
                               "Доставка возможна после закрытия недели. Сравни обороты отдельно. Исключи выкупаемость из анализа и плана проверок.",
                               "Валовая прибыль до расходов на РК. Не объясняй её динамику наценкой или оценочной себестоимостью.",
                               "Темп роста валовой прибыли минус темп оборота: gp_minus_revenue_growth_pp — свой разрыв, growth_gap_contribution_pp — вклад в разрыв площадки. Знаки могут отличаться.",
+                              "До выбора МАКРО сравни недельный темп с прошлогодним (diff_pp), каждую неделю год к году (yoy_pct) и с медианой четырёх недель до базы (trend).",
+                              "weekdays — сдвиг на 52 недели, calendar — те же даты. scope_changed — менялся состав продающих кабинетов, incomplete — не все дни. Один аналог не доказывает норму.",
                               "detected — наблюдение, не ошибка.",
                               "Для отношений нужен положительный знаменатель.",
                               "МАКРО по коду. Приоритеты выбирай сам. Проверь причины."])
@@ -532,7 +542,7 @@ def investigate(request, fetch, *, item_analysis=None):
                 "A01 — отрицательная валовая прибыль текущей недели. Проверь возвраты, корректировки и даты. Отсутствие операций не доказывает вывод товара или дефицит.",
             ])
             step = "output"
-        return bounded(result)
+        return bounded(result, cards)
     except FunnelBlock as exc:
         reason = str(exc)
         if groups is not None:
@@ -546,7 +556,9 @@ def investigate(request, fetch, *, item_analysis=None):
                             "Проверьте канал, маркетплейс, дату и режим. Дополнительные фильтры запрещены."),
                   "knowledge": "Проверьте карточки и указатель.", "market": "Проверьте формат ответа MCP.",
                   "items": "Не сошлась сверка товаров.",
+                  "history": "Не сошлась сверка истории.",
                   "coverage": "Не сошлась сверка покрытия МАКРО."}.get(step, "Не удалось сверить обзор.")
+    reason = reason.replace("hist_", "hist ")
     if not reason or not all(c.isalpha() or c in " ,.:()−-" for c in reason):
         reason = "Проверка не пройдена. См. этап сверки."
     return dict(status="BLOCKED", output_mode=mode, step=step, reason=reason, row_counts=counts, **diagnostics)
