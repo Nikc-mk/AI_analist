@@ -35,6 +35,7 @@ test("one Build call returns both weeks and all macros without amounts by defaul
   expect(result.totals).toMatchObject({ revenue_growth_pct: 50, gp_growth_pct: 10, created_revenue_growth_pct: 20,
     average_price_growth_pct: 0, buyout_change_pp: 20, markup_change_pp: -10, qty: [14, 21] })
   expect(result.macro.profiles).toHaveLength(4)
+  expect(result.macro.profiles.find(p => p.key === "A").growth_gap_contribution_pp).toBe(-90)
   expect(calls).toHaveLength(1)
   expect(result.audit).toEqual([{ step: "market", status: "received", max_rows: calls[0].max_rows }])
   expect(actions.map(([action]) => action)).toEqual(["weekly_market", "read", "read", "shell", "ssas_execute_query"])

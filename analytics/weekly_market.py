@@ -333,6 +333,12 @@ def sign(value):
     return (value > 0) - (value < 0) if value is not None else None
 
 
+def growth_gap(rates):
+    """Apply the same sign to market growth rates and additive contributions."""
+    if rates["GP"] is not None and rates["Revenue"] is not None:
+        return rates["GP"] - rates["Revenue"]
+
+
 def overview(pair, full):
     result = {}
     rates = {}
@@ -352,8 +358,7 @@ def overview(pair, full):
         a, b = [100 * v[key] if v[RATIOS[key][1]] > 0 else None for v in pair]
         result[name + "_pct"] = [rounded(a), rounded(b)]
         result[name + "_change_pp"] = rounded(b - a) if a is not None and b is not None else None
-    r, g = rates["Revenue"], rates["GP"]
-    result["gp_minus_revenue_growth_pp"] = rounded(g - r) if g is not None and r is not None else None
+    result["gp_minus_revenue_growth_pp"] = rounded(growth_gap(rates))
     return result
 
 
@@ -365,11 +370,13 @@ def profiles(pair, macros, full):
     selected = {p["key"] or None for p in coverage["positions"]}
     losses = covered = Decimal(0)
     changes = {"Revenue": Decimal(0), "GP": Decimal(0)}
+    gap_sum = Decimal(0)
     details = []
     for code in sorted(macros, key=lambda x: x or ""):
         values = macros[code]
         presence = "both" if all(values) else "only_base" if values[0] else "only_current"
         detail = dict(key=code, presence=presence, in_loss_selection=code in selected)
+        contributions = {}
         for key, name in (("Revenue", "revenue"), ("GP", "gp")):
             a, b = [v[key] if v else None for v in values]
             delta = (b or 0) - (a or 0)
@@ -377,7 +384,8 @@ def profiles(pair, macros, full):
             detail[name + "_growth_pct"] = rounded(growth(a, b))
             detail["delta_" + name + "_sign"] = sign(delta)
             base = pair[0][key]
-            detail[name + "_growth_contribution_pp"] = rounded(100 * delta / base) if base > 0 else None
+            contributions[key] = 100 * delta / base if base > 0 else None
+            detail[name + "_growth_contribution_pp"] = rounded(contributions[key])
             if full:
                 detail[name] = [rounded(a), rounded(b)]
                 detail["delta_" + name] = rounded(delta)
@@ -385,12 +393,19 @@ def profiles(pair, macros, full):
                 losses -= delta
                 if code in selected:
                     covered -= delta
+        gap = growth_gap(contributions)
+        detail["growth_gap_contribution_pp"] = rounded(gap)
+        if gap is not None:
+            gap_sum += gap
         details.append(detail)
     for key, value in changes.items():
         expected = pair[1][key] - pair[0][key]
         match(value, expected, key)
         if pair[0][key] > 0:
             match(100 * value / pair[0][key], 100 * expected / pair[0][key], key + " pp")
+    market_gap = growth_gap({k: growth(pair[0][k], pair[1][k]) for k in changes})
+    if market_gap is not None:
+        match(gap_sum, market_gap, "МАКРО: разрыв темпов ВП и оборота")
     check(covered >= Decimal(str(p1.TARGET)) * losses, "Недостаточно покрытия снижений ВП")
     check(coverage["share"] == (float(covered / losses) if losses else None), "Неверная доля снижений ВП")
     return dict(count=len(details), selected=len(selected), share=coverage["share"], target=p1.TARGET,
@@ -463,16 +478,19 @@ def investigate(request, fetch):
                       limits=["Предварительная сверка. Закрытие периодов и финансовый допуск не подтверждены.",
                               "Обе недели в одном запросе. Не объединять результаты разных запусков.",
                               "Выкупаемость — отношение оборотов за период, не доля выкупленных заказов одной когорты.",
-                              "ВП факт API до расходов на РК. Наценка зависит от оценочной себестоимости.",
+                              "ВП факт API до расходов на РК. Оценочная себестоимость влияет на расчёт наценки, но ею нельзя объяснять ВП.",
+                              "Снижение наценки или выкупаемости само по себе не доказывает причину динамики ВП.",
+                              "growth_gap_contribution_pp — вклад МАКРО в рост ВП минус вклад в рост оборота. Сравни отдельно с потерями ВП.",
+                              "detected — техническое наблюдение в карточке, не признак ошибки данных.",
                               "Проценты и средняя цена при неположительном знаменателе не интерпретируются.",
                               "Все МАКРО по коду. Приоритеты выбирает аналитик. Причины требуют проверки."])
         result["limits"].append("Исключены все операции кабинетов без названия и с B2B в начале или конце названия.")
         if any(t["BlankCreatedRows"] for t in pair):
-            result["limits"].append("Есть строки воронки без order_amount. Это не число заказов. Полнота загрузки не подтверждена.")
+            result["limits"].append("Строки без order_amount допустимы. Среди них не найдено строк с ненулевым order_qty. Полнота загрузки не подтверждена.")
         if "shows" in info["unavailable_funnel_fields"]:
             result["limits"].append("WB: общие показы недоступны. CTR и конверсии от показов не рассчитывать.")
         if scope[0] == "CL":
-            result["limits"].append("CL: выкупаемость только для всей пары. Подтвердите охват централизованной воронки.")
+            result["limits"].append("CL: created_schemes — место записи общего созданного оборота, не его принадлежность схеме. Выкупаемость только по паре после сверки охвата.")
         return bounded(result)
     except FunnelBlock as exc:
         reason = str(exc)

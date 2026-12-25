@@ -114,6 +114,9 @@ class Market(unittest.TestCase):
         self.assertEqual(set(profiles), {"A", "B", None, "new"})
         self.assertEqual(profiles["A"]["gp_growth_pct"], -60)
         self.assertEqual(profiles["A"]["gp_growth_contribution_pp"], -40)
+        self.assertEqual(profiles["A"]["growth_gap_contribution_pp"], -90)
+        self.assertEqual(profiles[None]["growth_gap_contribution_pp"], -1.67)
+        self.assertEqual(profiles["new"]["growth_gap_contribution_pp"], 1.67)
         self.assertEqual(profiles["B"]["revenue_growth_pct"], 0)
         self.assertEqual(profiles[None]["gp"], [35, None])
         self.assertEqual(profiles["new"]["presence"], "only_current")
@@ -722,6 +725,42 @@ class Market(unittest.TestCase):
                     r[COLUMNS.index(field)] += .01 if r[6] == "A" else -.01
             self.assert_blocked(data)
 
+    def test_largest_gp_loss_need_not_drive_the_growth_gap(self):
+        from decimal import Decimal as D
+        from .weekly_market import profiles
+
+        def part(rev, gp):
+            return dict(Revenue=D(rev), GP=D(gp))
+
+        # A loses 20 pp of market GP growth and 20 pp of revenue growth.
+        # B gains 25 pp and 30 pp respectively: all of the gap comes from B.
+        pair = [part(100, 20), part(110, 21)]
+        items = {"A": [part(40, 10), part(20, 6)], "B": [part(60, 10), part(90, 15)]}
+        a, b = profiles(pair, items, False)["profiles"]
+        self.assertTrue(a["in_loss_selection"])
+        self.assertEqual(a["growth_gap_contribution_pp"], 0)
+        self.assertFalse(b["in_loss_selection"])
+        self.assertEqual(b["growth_gap_contribution_pp"], -5)
+        for field in ("GP", "Revenue"):
+            for value in (0, -1):
+                base = part(100, 20) | {field: D(value)}
+                p = profiles([base, pair[1]], {"A": [base, pair[1]]}, False)
+                self.assertIsNone(p["profiles"][0]["growth_gap_contribution_pp"])
+
+    def test_growth_gap_uses_unrounded_contributions_and_has_its_own_control(self):
+        from decimal import Decimal as D
+        from .weekly import Discrepancy
+        from .weekly_market import profiles
+        base = dict(Revenue=D(100), GP=D(100))
+        current = dict(Revenue=D("99.996"), GP=D("100.004"))
+        detail = {"A": [base, current]}
+        a = profiles([base, current], detail, False)["profiles"][0]
+        self.assertEqual((a["revenue_growth_contribution_pp"], a["gp_growth_contribution_pp"]), (0, 0))
+        self.assertEqual(a["growth_gap_contribution_pp"], .01)
+        # Each measure is within tolerance, the gap is off by 0.016 pp.
+        with self.assertRaises(Discrepancy):
+            profiles([base, dict(Revenue=D("100.004"), GP=D("99.996"))], detail, False)
+
     def test_subcent_declines_and_precision_across_the_tolerance_boundary(self):
         from decimal import Decimal as D
         from .weekly_market import profiles
@@ -761,6 +800,7 @@ class Market(unittest.TestCase):
             self.assertEqual(len({p["key"] for p in decoded}), m["count"])
             self.assertEqual("gp" in decoded[0], mode == "full")
             self.assertEqual(next(p for p in decoded if p["key"] == "A")["gp_growth_pct"], -60)
+            self.assertEqual(next(p for p in decoded if p["key"] == "A")["growth_gap_contribution_pp"], -90)
         for r in rows(data, "macro"):
             if r[6]:
                 r[6] = "猫"*140 + r[6]
