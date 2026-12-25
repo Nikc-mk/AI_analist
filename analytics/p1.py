@@ -10,8 +10,10 @@ else:
     from scope import CHANNELS, MATRIX, PLAN_MATRIX, blank_cabinet, retail_cabinet
 
 TARGET = .80
-API_COST_NOTE = ("GP-01: оборот и ВП — самостоятельные меры факт API. Себестоимость — условная средняя "
-                 "по партиям товара в остатке в месяце продажи. Только справочно, не для расчёта или объяснения ВП.")
+PROFIT_LABEL_NOTE = ("Пиши полностью во всём ответе, включая заголовки и таблицы: gp — «валовая прибыль», "
+                     "delta_gp — «изменение валовой прибыли». Выполнение плана — отдельный показатель.")
+API_COST_NOTE = ("GP-01: оборот и валовая прибыль — самостоятельные меры факт API. Себестоимость — условная средняя "
+                 "по партиям товара в остатке в месяце продажи. Только справочно, не для расчёта или объяснения валовой прибыли.")
 
 
 def plan_bridge(gp, rev, plan_gp, plan_rev):
@@ -186,11 +188,11 @@ def checked_facts(gp, rows, result):
             cov["share"] != (float(raw_covered/raw_total) if raw_total else None)):
         raise ValueError("Недостаточное или несогласованное покрытие отрицательных вкладов")
     direction = "рост" if delta>0 else "снижение" if delta<0 else "без изменения"
-    facts = [f"ВП за две недели по отдельности: {gp[0]} → {gp[1]} ₽, {direction}, ΔВП {delta:+} ₽.",
+    facts = [f"Валовая прибыль за две недели по отдельности: {gp[0]} → {gp[1]} ₽, {direction}, изменение {delta:+} ₽.",
              f"Снижения {cov['declines']} ₽, компенсации {cov['offsets']} ₽, вне отбора снижений {cov['remaining']} ₽."]
     plan = result["plan"]
     if plan:
-        for key,name in (("gp","ВП"),("rev","Оборот")):
+        for key,name in (("gp","Валовая прибыль"),("rev","Оборот")):
             p = plan[key]
             equal(p["plan"]-p["actual"],p["gap"])
             facts.append(f"{name} MTD: план {p['plan']} ₽, факт {p['actual']} ₽, план − факт {p['gap']} ₽.")
@@ -266,11 +268,11 @@ def financial(channel, gp, rows, plan=None, year=None, scheme_plans=None):
         flags.append("A04")
     checks = []
     if negative < 0:
-        checks.append("Сверить возвраты, корректировки и ВП убыточных предложений")
+        checks.append("Сверить возвраты, корректировки и валовую прибыль убыточных предложений")
     if detail["offsets"] and detail["declines"]:
         checks.append("Сопоставить предложения одного товара по кабинетам до вывода о потере")
     if gap > 0 or shortfalls:
-        checks.append("Сверить плановые оборот и маржинальность даже при стабильной недельной ВП")
+        checks.append("Сверить плановые оборот и маржинальность даже при стабильной валовой прибыли за неделю")
     if repeats(gp,year):
         checks.append("Динамика похожа на прошлогоднюю; проверить календарь и независимые причины")
     if delta < 0 and not checks:
@@ -285,7 +287,7 @@ def financial(channel, gp, rows, plan=None, year=None, scheme_plans=None):
         result.update(plan_by_scheme=scheme_plans,scheme_shortfalls=shortfalls)
         if len(scheme_plans)>1:
             result["checked_facts"].extend(
-                f"{s} · ВП MTD: план {p['gp']['plan']} ₽, факт {p['gp']['actual']} ₽, "
+                f"{s} · Валовая прибыль MTD: план {p['gp']['plan']} ₽, факт {p['gp']['actual']} ₽, "
                 f"план − факт {p['gp']['gap']} ₽." for s,p in scheme_plans.items())
     return result
 
@@ -393,7 +395,7 @@ def prepare(case):
     detail = financial(case["channel"],gp,rows,plan,case.get("year"),scheme_plans)
     for row in rows:
         if any(abs(a-b-c) > .010001 for a,b,c in zip(row["rev"],row["cost"],row["gp"])):
-            raise ValueError("ВП предложения не сходится")
+            raise ValueError("Валовая прибыль предложения не сходится")
     views.update(driver_views(rows,detail))
     if "inventory" in views and "capital" in views["inventory"]:
         detail["stock_value"] = views["inventory"]["capital"]

@@ -11,7 +11,7 @@ export default Plugin.define({
     await ctx.tool.transform(editor => {
       editor.add({
         name: "save_report",
-        description: "Сохранить итоговый управленческий отчёт одного канала в HTML. Передай Markdown из ответа, в первой строке — тема с каналом. Верни ссылку пользователю.",
+        description: "Сохранить итоговый управленческий отчёт одного канала в HTML. Передай Markdown из ответа, в первой строке — тема с каналом. Пиши «валовая прибыль» и «выполнение плана» полностью, включая таблицы. Верни ссылку пользователю.",
         options: { codemode: false },
         input: {
           type: "object",

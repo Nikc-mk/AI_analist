@@ -191,7 +191,10 @@ class Pilot(unittest.TestCase):
         verify(r)
         self.assertNotIn("remaining", r["offers"])
         self.assertNotIn("remaining", r["details"][0]["offers"])
-        self.assertNotIn("ВП за две недели по отдельности", json.dumps(r, ensure_ascii=False))
+        self.assertIn("Валовая прибыль", base["checked_facts"][0])
+        self.assertNotIn("ВП", " ".join(base["checked_facts"] + r["limits"]))
+        for fact in base["checked_facts"]:
+            self.assertNotIn(fact, json.dumps(r, ensure_ascii=False))
 
     def test_percent_only_is_invariant_to_scaling_all_amounts(self):
         request = REQUEST | dict(output_mode="percent_only")

@@ -64,6 +64,9 @@ function render(channel, markdown) {
   if (!visible.includes("\n") || !visible.split("\n", 1)[0].match(labels)?.includes(channel) ||
       visible.match(labels).some(label => label.toUpperCase() !== channel))
     throw new Error("Передай один канал с его названием в теме и текстом ниже")
+  // The same initials can mean plan attainment. Never guess or rewrite the author's figures or IDs.
+  if (/(?<![\p{L}\d_])Δ?ВП(?![\p{L}\d_])/iu.test(visible))
+    throw new Error("Напиши показатель полностью: «валовая прибыль», «изменение валовой прибыли» или «выполнение плана».")
   return body
 }
 

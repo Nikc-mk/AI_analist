@@ -10,10 +10,10 @@ from analytics.scope import COMBINATIONS, allowed_schemes
 
 ROOT = Path(__file__).parent
 TOPICS = {
-    "profit": "ВП, маржа, МАКРО",
+    "profit": "валовая прибыль, маржа, МАКРО",
     "sales": "продажи, оборот",
     "planning": "план-факт",
-    "inventory": "ТМЗ, дефицит, упущенная ВП",
+    "inventory": "ТМЗ, дефицит, упущенная валовая прибыль",
     "advertising": "реклама, ДРР",
     "buyout": "выкупаемость",
     "funnel": "воронка, корзина",

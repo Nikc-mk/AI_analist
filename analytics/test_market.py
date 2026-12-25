@@ -673,6 +673,17 @@ class Market(unittest.TestCase):
         self.assertNotRegex(json.dumps(r), r'cab-a|private-version|"(rows|revenue|gp|cost|average_price|created_revenue|delta_gp|delta_revenue|delta_created_revenue|delta_average_price|declines|offsets|checked_facts)"\s*:')
         self.assertEqual(r["macro"]["profiles"][0]["delta_gp_sign"], -1)
 
+    def test_profit_is_spelled_out_in_both_modes(self):
+        for mode in ("full", "percent_only"):
+            result = self.run_case(output_mode=mode)
+            notes = " ".join(result["limits"])
+            self.assertNotIn("ВП", notes)
+            self.assertIn("валовая прибыль", notes.lower())
+            if mode == "full":
+                card = result["rules"]["GP-01"]
+                self.assertIn("[Прибыль валовая ВП, %]", card)
+                self.assertIn("выполнение плана по валовой прибыли", card)
+
     def test_examples_in_cards_and_worker_errors_do_not_bypass_redaction(self):
         import knowledge
         from .weekly import Block

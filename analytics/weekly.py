@@ -390,7 +390,7 @@ def check_partition(parts, parent):
         r0, r1 = (Fraction(str(v[0])) for v in parent)
         if g0 > 0:
             rate = sum(growth_effect(pair, parent) for pair in parts)
-            check(abs(rate - 100 * (g1 - g0) / g0) <= PP_TOLERANCE, "Невязка вкладов в рост ВП свыше 0,01 п.п.")
+            check(abs(rate - 100 * (g1 - g0) / g0) <= PP_TOLERANCE, "Невязка вкладов в рост валовой прибыли свыше 0,01 п.п.")
         if min(r0, r1) > 0:
             margin = sum(margin_effect(pair, parent) for pair in parts)
             check(abs(margin - 100 * (g1/r1 - g0/r0)) <= PP_TOLERANCE, "Невязка вкладов в маржу свыше 0,01 п.п.")
@@ -509,7 +509,7 @@ def item_profiles(observed, groups, total, macros, financial, rankings, requeste
     negatives = {k: Decimal(str(b[2])) for k, (_, b) in observed.items() if b is not None and b[2] < 0}
     check(bool(negatives) == ("A01" in financial["flags"]) and
           negatives == {x["key"]: Decimal(str(x["gp"])) for x in financial["losses"]},
-          "Состав отрицательной ВП расходится с A01")
+          "Состав отрицательной валовой прибыли расходится с A01")
     negative_gp = sum(negatives.values())
     current_only = sum(observed[k][0] is None for k in negatives)
     a01 = dict(count=len(negatives), only_current=current_only, both=len(negatives)-current_only,
@@ -631,7 +631,8 @@ def investigate(request, fetch):
                          request.get("inspect_items", []))
         result.update(rules=rules, row_counts=counts, numeric_formats=formats, gp_checks=gp_checks,
                       version_checked=None not in versions,
-                      limits=["Только сверка загруженного факта, закрытие и допуск не подтверждены.", p1.API_COST_NOTE,
+                      limits=["Только сверка загруженного факта, закрытие и допуск не подтверждены.",
+                              p1.PROFIT_LABEL_NOTE, p1.API_COST_NOTE,
                               "SALES-01: история продаж API пересчитывается. Не смешивать данные разных запусков.",
                               "TMZ-01: в CL нет FBO и данных ТМЗ. По отсутствию продаж нельзя установить дефицит.",
                               "Нет плана, локальных ДРР и выкупаемости кабинета.",
@@ -639,7 +640,7 @@ def investigate(request, fetch):
                               f"Проверены все МАКРО. Показано до {PROFILE_LIMIT} профилей, остальные — profile_remainder.",
                               "Вклады в п.п.: offers.presence и профили — в кабинет, presence профиля — в сам МАКРО.",
                               "Приоритеты расследования выбирает и обосновывает модель. Порядок товаров — по коду.",
-                              "A01 — отрицательная ВП товара за текущую неделю. Проверь возвраты, корректировки и даты.",
+                              "A01 — отрицательная валовая прибыль товара за текущую неделю. Проверь возвраты, корректировки и даты.",
                               "На единицу — отношение сумм. До проверки возвратов и дат не объяснять причины.",
                               "null в паре позиции — нет учтённых операций. Это не доказательство причины."])
         step = "output"

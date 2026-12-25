@@ -16,7 +16,7 @@ const report = {
   channel: "ЕКОМ",
   markdown: `# ЕКОМ / WB · 14–20 декабря
 
-**ВП** ниже на 1 200,50 ₽.
+**Валовая прибыль** ниже на 1 200,50 ₽.
 [Оборот факт API, руб]: 7200
 
 | МАКРО | Изменение |
@@ -42,7 +42,7 @@ test("the browser download points to the exact private, self-contained report", 
   const html = await readFile(file, "utf8")
   expect(html).toContain('<meta charset="utf-8">')
   const body = html.match(/<article>(.*?)<\/article>/s)[1]
-  for (const token of ["<h1>ЕКОМ", "<strong>ВП</strong>", "[Оборот факт API, руб]: 7200",
+  for (const token of ["<h1>ЕКОМ", "<strong>Валовая прибыль</strong>", "[Оборот факт API, руб]: 7200",
     "<table", "<thead>", "<tbody>", "А &amp; Б", "−1 200,50 ₽", "В | Г", "+3,5%", "<li>", "&lt; 5%"])
     expect(body).toContain(token)
   expect(body).not.toContain("Скопировать")
@@ -57,11 +57,24 @@ test("repeated exports are separate and only contain the requested channel", asy
   expect(html).not.toContain("ЕКОМ")
 })
 
+test("ambiguous profit shorthand cannot reach the report or its clipboard copy", async () => {
+  for (const markdown of [
+    "# ЕКОМ · ВП\n\nИтог", "# ЕКОМ\n\n**ВП** выросла", "# ЕКОМ\n\nСнижение **В**П",
+    "# ЕКОМ\n\nВаловая прибыль (ВП)", "# ЕКОМ\n\n| Категория | ΔВП |\n|---|---:|\n| А | −5% |",
+  ]) {
+    await expect(saveInFixture({ ...report, markdown })).rejects.toThrow("валовая прибыль")
+  }
+  expect(await readdir(root)).toEqual([])
+  const markdown = "# CL · Выполнение плана по валовой прибыли\n\nВклад ВП123 в изменение валовой прибыли: +1 п.п."
+  const { path } = await saveInFixture({ channel: "CL", markdown })
+  expect(await readFile(join(root, path), "utf8")).toContain("Вклад ВП123 в изменение валовой прибыли")
+})
+
 test("invalid scopes, empty reports and inconsistent rows are not saved", async () => {
   for (const markdown of ["", "ЕКОМ", "# CL / WB\nЕКОМ", "# ЕКОМ\nОстаток CL", "# ЕКОМ\nECOM",
-    "# [WB](ЕКОМ)\n\nВП: −100 ₽", "# ЕКОМ / WB\n\n**C**L: −100 ₽",
-    "# ЕКОМ / WB\n\n> | МАКРО | ВП |\n> |---|---:|\n> | А | Б | −1 200,50 ₽ |",
-    "# ЕКОМ\n\n| Площадка | ВП |\n|---|---|\n| А | Б | −900 ₽ |"]) {
+    "# [WB](ЕКОМ)\n\nВаловая прибыль: −100 ₽", "# ЕКОМ / WB\n\n**C**L: −100 ₽",
+    "# ЕКОМ / WB\n\n> | МАКРО | Валовая прибыль |\n> |---|---:|\n> | А | Б | −1 200,50 ₽ |",
+    "# ЕКОМ\n\n| Площадка | Валовая прибыль |\n|---|---|\n| А | Б | −900 ₽ |"]) {
     await expect(saveInFixture({ ...report, markdown })).rejects.toThrow()
   }
   await expect(saveInFixture({ ...report, channel: "../ЕКОМ" })).rejects.toThrow()
@@ -75,7 +88,7 @@ test("the permission check sees the actual channel and file before writing", asy
   }
   await expect(saveReport(root, report, check)).rejects.toThrow("Запрещено")
   expect(await readdir(root)).toEqual([])
-  await saveReport(root, { channel: "CL", markdown: "# CL / YD\n\nВП: −100 ₽" }, check)
+  await saveReport(root, { channel: "CL", markdown: "# CL / YD\n\nВаловая прибыль: −100 ₽" }, check)
 })
 
 test("failed close leaves no copy and a retry succeeds", async () => {
@@ -106,12 +119,12 @@ test("untrusted names, links, code and HTML cannot add active content", async ()
 
 \`<img src=x>\` &#60;iframe&#62;
 
-> [ВП]: 123`
+> [Валовая прибыль]: 123`
   const { path } = await saveInFixture({ channel: "CL", markdown })
   const html = await readFile(join(root, path), "utf8")
   expect(html).not.toMatch(/<img|<iframe|<script>|https:|javascript:/)
   expect(html).toContain("&lt;script&gt;bad()")
-  expect(html).toContain("[ВП]: 123")
+  expect(html).toContain("[Валовая прибыль]: 123")
 })
 
 test("a reports symlink cannot redirect a write", async () => {
