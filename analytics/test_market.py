@@ -61,6 +61,24 @@ def update(row, **values):
         row[COLUMNS.index(k)] = v
 
 
+def independent_funnels(data, market):
+    """CL OZON/WB: per day C&C falls from 100 to 80, DBS rises from 25 to 70."""
+    data["rows"] = [r for r in data["rows"] if r[0] != "scope" or r[3] in ("C&C", "DBS")]
+    data["row_count"] = len(data["rows"])
+    base_end = min(r[5] for r in rows(data, "total"))
+    for r in data["rows"]:
+        r[2] = market
+        if r[0] == "total":
+            update(r, FunnelRows=14, CreatedRows=14)
+        if r[0] in ("day", "hist_day") and r[3] != "C&C":
+            r[3:5] = ["DBS", "cab-b"]
+        if r[0] == "day":
+            amounts = (100, 80) if r[3] == "C&C" else (25, 70)
+            amount = amounts[int(r[5] > base_end)]
+            update(r, Created=amount, RawCreated=amount, FunnelRows=1, CreatedRows=1)
+    return data
+
+
 def sparse_fixture():
     """Two funnel sources. Only cab-a has amounts, including on days with other events."""
     data = fixture()
@@ -729,7 +747,68 @@ class Market(unittest.TestCase):
         self.assertEqual(base["created_schemes"], ["C&C","FBS"])
         self.assertEqual(base["created_sources"], 2)
 
-    def test_cl_other_markets_check_one_created_scheme_not_one_cabinet(self):
+    def test_cl_yd_express_adds_to_the_three_cabinet_funnel_once(self):
+        data = fixture()
+        for day, extra, total in ((20261212, 35, 910), (20261219, 315, 1365)):
+            update(rows(data, "day", DayKey=day, Кабинет="cab-d")[0], Created=extra, RawCreated=extra,
+                   FunnelRows=1, CreatedRows=1)
+            update(rows(data, "total", DayKey=day+1)[0], Created=total, RawCreated=total,
+                   FunnelRows=8, CreatedRows=8)
+        result = self.run_case(data, output_mode="full")
+        self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+        for week in result["funnel_checks"].values():
+            self.assertEqual(week["created_schemes"], ["C&C", "express"])
+        self.assertEqual(result["totals"]["created_revenue"], [910, 1365])
+        self.assertEqual(result["totals"]["created_revenue_growth_pct"], 50)
+        self.assertEqual(result["totals"]["gp"], [210, 231])
+
+    def test_cl_yd_rejects_even_a_single_misplaced_funnel(self):
+        for scheme in ("DBS", "FBS"):
+            with self.subTest(scheme=scheme):
+                data = fixture()
+                for r in data["rows"]:
+                    if r[3] in ("C&C", scheme):
+                        r[3] = scheme if r[3] == "C&C" else "C&C"
+                result = self.run_case(data)
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertEqual(result["step"], "reconcile")
+                self.assertIn(scheme, result["reason"])
+                self.assertEqual(result["funnel_checks"]["current"]["created_schemes"], [scheme])
+                self.assertFalse({"totals", "macro", "seasonality"} & result.keys())
+
+    def test_cl_yd_distinguishes_unreported_express_from_a_filled_zero(self):
+        data = fixture()
+        update(rows(data, "day", Кабинет="cab-d")[0], Created=0, RawCreated=0, FunnelRows=1, CreatedRows=1)
+        update(rows(data, "total")[0], FunnelRows=8, CreatedRows=8)
+        result = self.run_case(data)
+        self.assertEqual(result["status"], "PRELIMINARY")
+        self.assertEqual(result["funnel_checks"]["base"]["amount_schemes"], ["C&C", "express"])
+        self.assertEqual(result["funnel_checks"]["current"]["amount_schemes"], ["C&C"])
+        warnings = [s for s in result["limits"] if "order_amount" in s and "express" in s]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("current", warnings[0])
+
+    def test_cl_ozon_and_wb_reconcile_independent_funnels_across_new_year(self):
+        end = date(2026, 1, 11)
+        for market in ("OZON", "WB"):
+            with self.subTest(market=market):
+                data = independent_funnels(fixture(end), market)
+                params = dict(market=market, end_date=end.isoformat())
+                result = self.run_case(data, **params)
+                self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+                self.assertEqual(len(self.calls), 1)
+                self.assertEqual(result["scope"]["cabinet_count"], 2)
+                for week in result["funnel_checks"].values():
+                    self.assertEqual(week["created_schemes"], ["C&C", "DBS"])
+                self.assertEqual(result["totals"]["created_revenue_growth_pct"], 20)
+                self.assertNotIn("created_revenue", result["totals"])
+                full = self.run_case(data, output_mode="full", **params)
+                self.assertEqual(full["totals"]["created_revenue"], [875, 1050])
+                # Dropping DBS from both weekly controls must still fail reconciliation.
+                update(rows(data, "total")[0], Created=700, RawCreated=700)
+                self.assert_blocked(data, **params)
+
+    def test_cl_other_markets_allow_multiple_cabinets_per_scheme(self):
         for market in ("OZON", "WB"):
             data = fixture()
             for r in data["rows"]:
@@ -745,7 +824,10 @@ class Market(unittest.TestCase):
             self.assertEqual(result["totals"]["created_revenue_growth_pct"], 20)
             for r in rows(data, "scope", Кабинет="cab-c") + rows(data, "day", Кабинет="cab-c"):
                 r[3] = "DBS"
-            self.assert_blocked(data, market=market)
+            result = self.run_case(data, market=market)
+            self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+            self.assertEqual(result["scope"]["created_cabinets_by_scheme"], {"C&C":[1,1], "DBS":[1,0]})
+            self.assertEqual(result["totals"]["created_revenue_growth_pct"], 20)
 
     def test_opposite_cent_errors_must_not_accumulate_within_macros(self):
         for field in ("GP", "Revenue"):

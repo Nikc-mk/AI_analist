@@ -22,6 +22,8 @@ FUNNEL = ("Created", "RawCreated", "FunnelRows", "CreatedRows")
 ADDITIVE = (*SALES, "FactRows", *FUNNEL)
 BRIDGE = ("Revenue", "GP", "FactRows")
 RATIOS = {"Markup": ("GP", "Cost"), "Price": ("Revenue", "Qty")}
+# CL-YD-001: C&C covers C&C, DBS and FBS together; express has its own funnel.
+CL_YD_FUNNEL = ("C&C", "express")
 
 
 class FunnelBlock(Block):
@@ -277,6 +279,20 @@ def funnel_checks(groups, days, *, totals_only=False):
     return result
 
 
+def cl_funnel_limits(market, schemes, checks):
+    if market == "YD":
+        expected = CL_YD_FUNNEL
+        yield "CL / YD: воронка C&C общая для C&C, DBS и FBS. У express своя воронка."
+    else:
+        expected = schemes
+        yield f"CL / {market}: воронки C&C и DBS независимы. В итог входят суммы обеих схем при наличии данных."
+    for label, week in checks.items():
+        missing = [s for s in expected if s not in week["amount_schemes"]]
+        if missing:
+            yield (f"{label}: нет заполненных order_amount на {', '.join(missing)}. "
+                   "Полнота созданного оборота не подтверждена.")
+
+
 def aggregate(rows, fields):
     return {k: sum((r[k] for r in rows if r[k] is not None), Decimal(0)) for k in fields}
 
@@ -300,9 +316,10 @@ def controls(groups, scope, days):
                 sources_by_scheme[scheme][int(day >= days[7])].add(cabinet)
     check(all(all(weeks) for weeks in sources["FactRows"].values()),
           "Нет подтверждения продаж по схеме за одну из недель")
-    # Only CL / YD also requires exactly one cabinet per scheme (scope_checks).
-    if channel == "CL" and sum(any(weeks) for weeks in sources["Created"].values()) > 1:
-        raise FunnelBlock("Созданный оборот CL отражён на нескольких схемах")
+    if (channel, market) == ("CL", "YD"):
+        for scheme, weeks in sources["Created"].items():
+            if scheme not in CL_YD_FUNNEL and any(weeks):
+                raise FunnelBlock(f"CL YD: ненулевой созданный оборот на {scheme}. Проверьте привязку воронки.")
     for (day, code), row in groups["macro"].items():
         by_day[day].append(row)
         by_code[code][int(day >= days[7])].append(row)
@@ -532,7 +549,7 @@ def investigate(request, fetch, *, item_analysis=None):
         if "shows" in info["unavailable_funnel_fields"]:
             result["limits"].append("WB: общие показы недоступны. CTR и конверсии от показов не рассчитывать.")
         if scope[0] == "CL":
-            result["limits"].append("CL: created_schemes — место записи общего созданного оборота, не его принадлежность.")
+            result["limits"].extend(cl_funnel_limits(scope[1], scope[2], result["funnel_checks"]))
         if drill:
             step = "items"
             result["item_profiles"] = item_analysis(groups, days, pair, macros, codes, full, request.get("item_offset", 0))

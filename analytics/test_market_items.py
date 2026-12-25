@@ -5,7 +5,7 @@ import json
 from random import Random
 import unittest
 
-from .test_market import COLUMNS, REQUEST, fixture, rows, update
+from .test_market import COLUMNS, REQUEST, fixture, independent_funnels, rows, update
 
 
 def item_fixture(codes=("A", "B"), end=date(2026, 12, 20)):
@@ -104,6 +104,17 @@ class MarketItems(unittest.TestCase):
         self.assertEqual(by_item["in"]["delta_gp_sign"], 1)
         self.assertEqual(by_item["id-B"]["growth_gap_contribution_pp"], 50)
         self.assertNotRegex(json.dumps(result), r'"(?:revenue|gp|cost|average_price|unit_gp|delta_gp|RawGP|rows)":|cab-a|private-version')
+
+    def test_item_drill_keeps_both_cl_ozon_funnels_in_market_control(self):
+        end = date(2026, 1, 11)
+        data = independent_funnels(item_fixture(end=end), "OZON")
+        result = self.run_case(data, market="OZON", end_date=end.isoformat())
+        self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(result["checks"]["item_totals"])
+        self.assertEqual(result["totals"]["created_revenue_growth_pct"], 20)
+        self.assertEqual(result["scope"]["created_cabinets_by_scheme"], {"C&C": [1, 1], "DBS": [1, 1]})
+        self.assertNotIn("created_revenue", result["totals"])
 
     def test_missing_days_and_balancing_errors_do_not_pass(self):
         for field in ("Qty", "Cost", "GP", "Revenue"):

@@ -94,7 +94,7 @@ def dax(start, end, filters, plan, split=False, signals=False, *, plan_scope=Fal
     elif not filters.get("cabinet"):
         args.append(RETAIL_FILTER)
     fields = FIELDS.copy()
-    # CL funnel metrics describe the market, not the individual P1 offer.
+    # CL P1 covers plan schemes only; offer-level signals are not enabled here.
     if split and signals and not (plan_scope and filters["channel"]=="CL"):
         fields.update(detail_signals(filters))
     for alias,measure in fields.items():
@@ -446,7 +446,7 @@ class Analytics(FastMCP):
         result["priority"] = p1.priority(result)
         result["limits"] = ["Недоступные признаки: "+", ".join(result["unavailable"])]
         if filters["channel"]=="CL":
-            result["limits"].append("Только схемы план-факта. Воронку и рекламу нельзя приписывать кабинету CL.")
+            result["limits"].append("Только схемы план-факта. Воронка и реклама в расчёт P1 по CL не входят.")
         if "shows" in UNAVAILABLE_FUNNEL[filters["market"]]:
             result["limits"].append("FUN-02: у WB нет общих показов. CTR и конверсии от показов не рассчитывать.")
         if None in versions:
