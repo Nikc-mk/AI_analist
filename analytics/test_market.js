@@ -6,12 +6,14 @@ import { resolve } from "node:path"
 import * as bridge from "../.opencode/plugins/weekly-profit/bridge.js"
 
 const root = resolve(import.meta.dir, "..")
-const [request, table, sparse, items, holiday, ordered] = JSON.parse(execFileSync("python3", ["-B", "-E", "-s", "-S", "-X", "utf8", "-c",
+const [request, table, sparse, items, holiday, ordered, traced, matrix] = JSON.parse(execFileSync("python3", ["-B", "-E", "-s", "-S", "-X", "utf8", "-c",
   `import json
+from analytics.scope import MATRIX
 from analytics.test_market import REQUEST, fixture, sparse_fixture, ordered_funnels
-from analytics.test_market_items import item_fixture
+from analytics.test_market_items import item_fixture, traced_fixture
 from analytics.test_seasonality import holiday
-print(json.dumps([REQUEST, fixture(), sparse_fixture(), item_fixture(), holiday(), ordered_funnels(item_fixture())]))`,
+print(json.dumps([REQUEST, fixture(), sparse_fixture(), item_fixture(), holiday(), ordered_funnels(item_fixture()),
+                  traced_fixture(), [[*key, schemes] for key, schemes in MATRIX.items()]]))`,
 ], { cwd: root, encoding: "utf8" }))
 
 function fixture(data = table, tool = bridge.weeklyMarket) {
@@ -47,6 +49,39 @@ test("market item drill verifies the whole pair and releases only item profiles 
     gp: [80, 32], average_price: [60, 55], unit_gp: [20, 4], delta_gp: -48,
   })
   expect(fullRun.calls).toEqual(calls)
+})
+
+test("the summary validator accepts the Python fact matrix for every channel and market", async () => {
+  for (const [channel, market, schemes] of matrix) {
+    const data = structuredClone(items)
+    for (const row of data.rows) {
+      row[1] = channel
+      row[2] = market
+      if (row[4]) row[3] = schemes["abcd".indexOf(row[4].at(-1)) % schemes.length]
+    }
+    const result = await fixture(data, bridge.weeklyMarketItems).run({ channel, market, inspect_macros: ["A", "B"] })
+    expect(result.status).toBe("PRELIMINARY")
+    expect(result.scope.schemes).toEqual(schemes)
+  }
+})
+
+test("requested item traces keep both schemes, sales and funnel independent and redact amounts", async () => {
+  const { run, calls } = fixture(traced, bridge.weeklyMarketItems)
+  const args = { market: "OZON", inspect_macros: ["A", "B"], inspect_items: ["repeat", "in", "out"] }
+  const result = await run(args)
+  expect(result.status).toBe("PRELIMINARY")
+  expect(result.checks.item_sources).toBe(true)
+  expect(result.row_counts).toMatchObject({ trace: 28, trace_total: 14 })
+  expect(result.item_profiles.profiles[0]).toMatchObject({ key: "repeat",
+    sales_by_scheme: { "C&C": { qty: [4, null] }, DBS: { qty: [null, 8] } },
+    created_by_scheme: { DBS: { ordered_qty: [null, null] } },
+  })
+  expect(JSON.stringify(result)).not.toMatch(/"(gp|revenue|unit_gp|created_revenue|rows)":|cab-|RawOrderedQty/)
+  expect(calls).toHaveLength(1)
+  const blocked = await run({ ...args, inspect_items: ["repeat"] })
+  expect(blocked.status).toBe("BLOCKED")
+  expect(blocked).not.toHaveProperty("item_profiles")
+  expect(calls).toHaveLength(2)
 })
 
 test("daily item and source diagnostics are relative and use one SSAS statement", async () => {
@@ -352,7 +387,7 @@ test("unexpected diagnostic fields from a damaged market worker never reach the 
       await writeFile(resolve(dir, "analytics/weekly_market.py"), `print(${JSON.stringify(JSON.stringify(out))})\n`)
       const blocked = await bridge.weeklyMarket(dir, request, context, source, async () => {})
       expect(JSON.stringify(blocked)).not.toContain("PRIVATE_VALUE")
-      expect(blocked).toMatchObject({ status: "BLOCKED", step: "worker" })
+      expect([blocked.status, blocked.step]).toEqual(["BLOCKED", "worker"])
     }
     const input = { ...request, inspect_macros: ["A", "B"] }
     const { run } = fixture(items, bridge.weeklyMarketItems)
@@ -367,6 +402,40 @@ test("unexpected diagnostic fields from a damaged market worker never reach the 
     ]
     const history = verified.seasonality
     const macro = verified.macro
+    async function rejects(input, result) {
+      const worker = `import json\nprint(json.dumps(dict(step="market", query="EVALUATE\\nROW(\\"x\\",1)", max_rows=10000)),flush=True)\ninput()\nprint(${JSON.stringify(JSON.stringify({ result }))})\n`
+      await writeFile(resolve(dir, "analytics/market_items.py"), worker)
+      const blocked = await bridge.weeklyMarketItems(dir, input, context, source, async () => {})
+      expect([blocked.status, blocked.step]).toEqual(["BLOCKED", "worker"])
+      expect(blocked.audit).toHaveLength(1)
+      expect(JSON.stringify(blocked)).not.toMatch(/PRIVATE_VALUE|9654321/)
+    }
+    const focus = { ...input, market: "OZON", inspect_items: ["repeat", "in", "out"] }
+    const { source: origin, audit: steps, ...valid } = await fixture(traced, bridge.weeklyMarketItems).run(focus)
+    for (const corrupt of [
+      r => { r.checks.rows = [{ RawGP: 9654321 }] },
+      r => { r.row_counts.trace = 0 },
+      r => { r.row_counts.trace_total = 29 },
+      r => { r.item_profiles.profiles[0].sales_by_scheme.DBS.raw = 9654321 },
+      r => { r.item_profiles.profiles[1].created_by_scheme["C&C"].daily_ordered_qty = [9654321] },
+      r => { r.item_profiles.profiles[1].created_by_scheme["C&C"].funnel_source_counts.fill(0) },
+      r => { r.item_profiles.profiles.reverse() },
+      r => { delete r.item_profiles.profiles[1].sales_by_scheme },
+      r => {
+        r.scope.schemes = ["C&C"]
+        delete r.created_by_scheme.DBS
+        for (const key of ["sales_cabinets_by_scheme", "funnel_cabinets_by_scheme", "created_cabinets_by_scheme"])
+          delete r.scope[key].DBS
+        for (const p of r.item_profiles.profiles.slice(0, 3)) {
+          delete p.sales_by_scheme.DBS
+          delete p.created_by_scheme.DBS
+        }
+      },
+    ]) {
+      const result = structuredClone(valid)
+      corrupt(result)
+      await rejects(focus, result)
+    }
     for (const invalid of [
       ...badPages.map(item_profiles => ({ item_profiles })),
       { created_by_scheme: { ...verified.created_by_scheme, PRIVATE_VALUE: {} } },
@@ -381,13 +450,7 @@ test("unexpected diagnostic fields from a damaged market worker never reach the 
       { macro: { ...macro, profiles: macro.profiles.map(p => ({ ...p, calendar_gp_prior: "PRIVATE_VALUE" })) } },
       { macro: { ...macro, profile_fields: ["key", "prior_gp"], profiles: macro.profiles.map(p => [p.key, 9654321]) } },
     ]) {
-      const out = { result: { ...verified, ...invalid } }
-      const worker = `import json\nprint(json.dumps(dict(step="market", query="EVALUATE\\nROW(\\"x\\",1)", max_rows=10000)),flush=True)\ninput()\nprint(${JSON.stringify(JSON.stringify(out))})\n`
-      await writeFile(resolve(dir, "analytics/market_items.py"), worker)
-      const blocked = await bridge.weeklyMarketItems(dir, input, context, source, async () => {})
-      expect(blocked).toMatchObject({ status: "BLOCKED", step: "worker" })
-      expect(blocked.audit).toHaveLength(1)
-      expect(JSON.stringify(blocked)).not.toMatch(/PRIVATE_VALUE|9654321/)
+      await rejects(input, { ...verified, ...invalid })
     }
   } finally {
     await rm(dir, { recursive: true, force: true })

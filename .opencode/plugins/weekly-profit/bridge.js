@@ -47,18 +47,48 @@ const exact = (obj, fields) => obj && Object.keys(obj).length === Object.keys(fi
 const schemes = values => Array.isArray(values) && values.length <= 4 && new Set(values).size === values.length &&
   values.every(s => ["C&C", "DBS", "express", "FBS", "FBO", "FBP"].includes(s))
 
-function validMarketCounts(counts, drill) {
+function validMarketCounts(counts, drill, trace) {
   const parts = ["scope", "total", "day", "macro", "hist_total", "hist_day", "hist_macro"]
   if (drill) parts.push("detail", "item")
+  if (trace) parts.push("trace_total", "trace")
   return counts && Object.keys(counts).length === parts.length && parts.every(k => count(counts[k])) &&
     Object.values(counts).reduce((a, b) => a + b, 0) <= 10000
 }
 
-function validCreatedSources({ created_by_scheme: sources, scope }) {
+function validMarketScope(scope, { channel, market }) {
+  // Match the fact matrix in analytics/scope.py independently of the worker.
+  const expected = {
+    CL: { OZON: ["C&C", "DBS"], WB: ["C&C", "DBS"], YD: ["C&C", "DBS", "express", "FBS"] },
+    ЕКОМ: { OZON: ["FBO", "FBP", "FBS"], WB: ["FBO", "FBP"], YD: ["DBS", "FBO", "FBP", "FBS"] },
+  }[channel]?.[market]
+  if (!Array.isArray(expected)) return false
+  const cabinetCounts = v => v && Object.keys(v).length === expected.length &&
+    expected.every(s => pair(v[s]) && v[s].every(n => count(n) && n <= scope.cabinet_count))
+  return exact(scope, {
+    channel: v => v === channel, market: v => v === market, cabinet_count: count, blank_cabinet_groups: count,
+    schemes: v => schemes(v) && v.length === expected.length && expected.every(s => v.includes(s)),
+    sales_cabinets_by_scheme: cabinetCounts, funnel_cabinets_by_scheme: cabinetCounts,
+    created_cabinets_by_scheme: cabinetCounts,
+    unavailable_funnel_fields: v => Array.isArray(v) && v.every(k => typeof k === "string" && /^[a-z_]+$/.test(k)),
+  })
+}
+
+function validMarketChecks(checks, drill, trace) {
+  const yes = v => v === true
+  return exact(checks, {
+    days: n => n === 14, direct_measures: yes, ratios: yes, macro_totals: yes,
+    ...(drill ? { item_totals: yes } : {}), ...(trace ? { item_sources: yes } : {}),
+  })
+}
+
+const sourceCounts = v => fortnight(v) && v.every(count)
+
+function validCreatedSources({ created_by_scheme: sources, scope }, item = false) {
   const expected = scope?.channel === "CL" && scope.market === "YD" ? ["C&C", "express"] : scope?.schemes
   if (!sources || !schemes(expected) || !expected.length || Object.keys(sources).length !== expected.length) return false
   return expected.every(s => exact(sources[s], {
-    source_counts: v => fortnight(v) && v.every(count),
+    source_counts: sourceCounts,
+    ...(item ? { funnel_source_counts: v => sourceCounts(v) && v.every((n, i) => n >= sources[s].source_counts[i]) } : {}),
     ordered_qty: pair, daily_ordered_qty: fortnight, ordered_qty_growth_pct: scalar,
     created_unit_growth_pct: scalar, created_growth_pct: scalar, created_contribution_pp: scalar,
     daily_created_growth_pct: week, daily_created_contribution_pp: week,
@@ -121,7 +151,17 @@ function validMarketProfiles({ seasonality, macro, totals }, mode) {
     macro.profiles.every(p => Array.isArray(p) && p.length === keys.length && keys.every((k, i) => profile[k](p[i])))
 }
 
-function validItemPage(page, input, mode) {
+function validSalesSources(sources, expected) {
+  if (!sources || !schemes(expected) || !expected.length || Object.keys(sources).length !== expected.length) return false
+  return expected.every(s => exact(sources[s], {
+    source_counts: sourceCounts, daily_qty: fortnight, daily_gp_contribution_pp: week,
+    qty: pair, qty_growth_pct: scalar, revenue_growth_pct: scalar, gp_growth_pct: scalar,
+    average_price_growth_pct: scalar, unit_gp_growth_pct: scalar,
+    revenue_contribution_pp: scalar, gp_contribution_pp: scalar,
+  }))
+}
+
+function validItemPage({ item_profiles: page, scope, row_counts: counts }, input, mode) {
   const codes = input.inspect_macros
   if (!page || Object.keys(page).length !== 7 || !Array.isArray(codes) ||
       !Array.isArray(page.categories) || page.categories.length !== codes.length ||
@@ -129,7 +169,10 @@ function validItemPage(page, input, mode) {
       !count(page.shown) || page.shown < 1 || page.shown > 32 || !Array.isArray(page.profiles) ||
       page.profiles.length !== page.shown || page.offset + page.shown > page.count) return false
   const end = page.offset + page.shown
-  if (page.next_offset !== (end < page.count ? end : null)) return false
+  const ids = input.inspect_items ?? []
+  if (!Array.isArray(ids) || ids.length > 3 || ids.length > page.shown) return false
+  if (input.inspect_items !== undefined && (!ids.length || page.offset)) return false
+  if (page.next_offset !== (!ids.length && end < page.count ? end : null)) return false
   const positiveQty = v => pair(v) && v.every(n => n > 0)
   if (page.unit_gp_bridge !== null && !exact(page.unit_gp_bridge, {
     inspected_qty: positiveQty, other_qty: positiveQty,
@@ -167,7 +210,15 @@ function validItemPage(page, input, mode) {
     gp_growth_contribution_pp: scalar, revenue_growth_contribution_pp: scalar, growth_gap_contribution_pp: scalar,
   }
   if (mode === "full") Object.assign(profile, { gp: pair, revenue: pair, delta_gp: scalar, delta_revenue: scalar })
-  return page.profiles.every(p => exact(p, profile)) && new Set(page.profiles.map(p => p.key)).size === page.shown &&
+  const pinned = {
+    ...profile,
+    sales_by_scheme: v => validSalesSources(v, scope.schemes),
+    created_by_scheme: v => validCreatedSources({ created_by_scheme: v, scope }, true),
+  }
+  return page.profiles.every((p, i) => i < ids.length ? exact(p, pinned) && p.key === ids[i] : exact(p, profile)) &&
+    new Set(page.profiles.map(p => p.key)).size === page.shown &&
+    (!ids.length || (counts.trace_total <= Math.min(counts.trace, ids.length * 14) &&
+      counts.trace >= page.profiles.slice(0, ids.length).reduce((n, p) => n + p.active_days[0] + p.active_days[1], 0))) &&
     page.categories.every(c => {
       const shown = page.profiles.filter(p => p.macro_key === c.key)
       return c.shown === shown.length && c.shown_selected === shown.filter(p => p.in_loss_selection).length
@@ -246,6 +297,7 @@ export function weeklyMarketItems(...args) {
 async function run(spec, root, input, context, source, authorize) {
   const { tool, command, files, stages } = spec
   const drill = spec === marketItems
+  const trace = drill && input?.inspect_items !== undefined
   const isMarket = spec === market || drill
   if (context.agent !== "build" || typeof authorize !== "function") throw Error(`${tool}: только Build`)
   const audit = []
@@ -298,7 +350,7 @@ async function run(spec, root, input, context, source, authorize) {
         child.stdin.end()
         if (await wait(() => closed) !== 0) break
         if (msg.result.output_mode !== mode || (mode === "percent_only" && hasAmounts(msg.result))) break
-        if (isMarket && !validMarketCounts(msg.result.row_counts, drill)) break
+        if (isMarket && !validMarketCounts(msg.result.row_counts, drill, trace)) break
         if (msg.result.status === "BLOCKED") {
           const { step, reason, row_counts, numeric_formats, gp_checks } = msg.result
           if (mode === "percent_only" || isMarket) {
@@ -315,7 +367,8 @@ async function run(spec, root, input, context, source, authorize) {
               }
               const checks = msg.result.funnel_checks
               if (checks !== undefined) {
-                if (!["market", "reconcile"].includes(step) || !validFunnelChecks(checks, scope !== undefined)) break
+                if (!(["market", "reconcile"].includes(step) || (trace && step === "items")) ||
+                    !validFunnelChecks(checks, scope !== undefined)) break
                 result.funnel_checks = checks
               }
               return result
@@ -326,12 +379,11 @@ async function run(spec, root, input, context, source, authorize) {
         }
         if (msg.result.status !== "PRELIMINARY" || audit.length !== stages.length) break
         if (isMarket) {
-          const { checks } = msg.result
-          if (drill && (checks?.item_totals !== true || !validItemPage(msg.result.item_profiles, input, mode))) break
+          if (!validMarketScope(msg.result.scope, input) || !validMarketChecks(msg.result.checks, drill, trace)) break
+          if (drill && !validItemPage(msg.result, input, mode)) break
           const keys = drill ? [...marketKeys, "item_profiles"] : marketKeys
-          if (Object.keys(msg.result).some(key => !keys.includes(key)) || checks?.days !== 14 ||
+          if (Object.keys(msg.result).some(key => !keys.includes(key)) ||
               !validFunnelChecks(msg.result.funnel_checks, false) || !validCreatedSources(msg.result) ||
-              checks.direct_measures !== true || checks.ratios !== true || checks.macro_totals !== true ||
               !validMarketProfiles(msg.result, mode)) break
           const result = { ...msg.result, source: sourceName, audit }
           if (Buffer.byteLength(JSON.stringify(result)) > 48 * 1024) {

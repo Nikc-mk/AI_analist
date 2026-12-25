@@ -6,7 +6,7 @@ import json
 import sys
 
 from . import weekly_market as market
-from .market_dax import DETAIL_FIELDS, MACRO_FIELDS, SALES
+from .market_dax import DETAIL_FIELDS, FUNNEL_FIELDS, MACRO_FIELDS, SALES
 from .weekly import check, economics, exchange, rounded, send
 from .weekly_output import MAX_ITEMS
 
@@ -175,7 +175,125 @@ def unit_gp_bridge(pair, inspected):
                 mix_pp=rounded(100 * mix / base), within_pp=rounded(100 * within / base))
 
 
-def analyze(groups, days, pair, macros, codes, full, offset):
+TRACE_SALES = (*SALES, "FactRows", "CompleteRows")
+
+
+def reconcile_cabinet(rows, control):
+    """Selected products are a subset, not a second total for the whole cabinet."""
+    check(control is not None, "Кабинет товара отсутствует в дневном срезе")
+    part = market.aggregate(rows, (*TRACE_SALES, *FUNNEL_FIELDS))
+    check(part["FactRows"] <= (control["FactRows"] or 0), "Слишком много операций товара в кабинете")
+
+    def counts(r):
+        # Both, amount only, quantity only, neither.
+        both, amounts, ordered = (r[k] or 0 for k in ("PairedRows", "CreatedRows", "OrderedRows"))
+        return both, amounts - both, ordered - both, (r["BlankCreatedRows"] or 0) - ordered + both
+
+    check(all(a <= b for a, b in zip(counts(part), counts(control))),
+          "Состав строк воронки товара противоречит срезу кабинета")
+    # Additional blank events do not change the control sum. Nonzero
+    # quantities outside the paired rows were already ruled out by the market.
+    for counter, fields in (("FactRows", SALES), ("CreatedRows", ("Created", "RawCreated")),
+                            ("PairedRows", ("OrderedQty", "RawOrderedQty"))):
+        if part[counter] == (control[counter] or 0):
+            for key in fields:
+                market.match(part[key], control[key] or 0, key)
+
+
+def sales_by_scheme(daily, days, pair, schemes):
+    by_day = defaultdict(list)
+    for (day, scheme, _), row in daily.items():
+        if row["FactRows"]:
+            by_day[scheme, day].append(row)
+
+    def contribution(a, b, key):
+        if (a or b) and pair[0][key] > 0:
+            delta = (b[key] if b else 0) - (a[key] if a else 0)
+            return rounded(100 * delta / pair[0][key])
+
+    result = {}
+    for scheme in schemes:
+        batches = [by_day[scheme, d] for d in days]
+        observations = [market.aggregate(rows, TRACE_SALES) if rows else None for rows in batches]
+        weeks = [[r for r in week if r] for week in (observations[:7], observations[7:])]
+        values = [market.aggregate(week, TRACE_SALES) if week else None for week in weeks]
+        rates = sales_metrics(values)
+        result[scheme] = dict(
+            source_counts=list(map(len, batches)),
+            daily_qty=[float(r["Qty"]) if r else None for r in observations],
+            daily_gp_contribution_pp=[contribution(a, b, "GP") for a, b in zip(observations[:7], observations[7:])],
+            qty=[float(r["Qty"]) if r else None for r in values], qty_growth_pct=rates["qty_growth_pct"],
+            revenue_growth_pct=rates["revenue_growth_pct"], gp_growth_pct=rates["gp_growth_pct"],
+            average_price_growth_pct=rates["unit_revenue_growth_pct"], unit_gp_growth_pct=rates["unit_gp_growth_pct"],
+            revenue_contribution_pp=contribution(*values, "Revenue"), gp_contribution_pp=contribution(*values, "GP"))
+    return result
+
+
+def reconcile_trace(parts, totals, fields, days, pair, pinned):
+    """Keep the monetary and contribution tolerances independent at each grain."""
+    check(parts.keys() == totals.keys(), "Дни продаж или воронки товара не совпадают с контролем")
+    measures = ("Created",) if "Created" in fields else ("GP", "Revenue")
+
+    def residual(actual, expected):
+        for k in fields:
+            market.match(actual[k], expected[k], k)
+        if "Created" in fields:
+            for row in (actual, expected):
+                market.match(row["Created"], row["RawCreated"], "Created")
+        return {k: actual[k] - expected[k] for k in measures}
+
+    weekly = {}
+    for sku, profile in pinned.items():
+        weekly[sku] = []
+        errors = []
+        for week in (days[:7], days[7:]):
+            keys = [(d, profile["macro_key"], sku) for d in week]
+            # Empty sums are only for internal additive checks.
+            actual = [market.aggregate(parts.get(key, ()), fields) for key in keys]
+            expected = [market.aggregate([totals[key]] if key in totals else [], fields) for key in keys]
+            weekly[sku].append(market.aggregate(expected, fields))
+            daily = [residual(a, b) for a, b in zip(actual, expected)]
+            errors.append([*daily, residual(market.aggregate(actual, fields), weekly[sku][-1])])
+        # A cent on opposite sides of the comparison can become two cents
+        # in the delta, or many percentage points on a small market base.
+        for a, b in zip(*errors):
+            for k in measures:
+                difference = b[k] - a[k]
+                market.match(difference, 0, k)
+                if pair[0][k] > 0:
+                    market.match(100 * difference / pair[0][k], 0, k + " pp")
+    return weekly
+
+
+def trace_sources(groups, days, pair, scope, pinned):
+    """The two independent day controls can have different sets of dates."""
+    sales, funnel, cabinets = defaultdict(list), defaultdict(list), defaultdict(list)
+    daily = {sku: {} for sku in pinned}
+    for (day, code, sku, scheme, cabinet), row in groups["trace"].items():
+        check(pinned[sku]["macro_key"] == code, "МАКРО товара расходится с фактом")
+        market.validate_funnel(row, "trace")
+        market.validate_facts(row, "trace")
+        key = (day, scheme, cabinet)
+        cabinets[key].append(row)
+        daily[sku][key] = row
+        if row["FactRows"]:
+            sales[day, code, sku].append(row)
+        if row["FunnelRows"]:
+            funnel[day, code, sku].append(row)
+    for key, rows in cabinets.items():
+        reconcile_cabinet(rows, groups["day"].get(key))
+    control = {k: v for k, v in groups["item"].items() if k[2] in pinned}
+    for row in groups["trace_total"].values():
+        market.validate_funnel(row, "trace_total")
+    reconcile_trace(sales, control, TRACE_SALES, days, pair, pinned)
+    weekly = reconcile_trace(funnel, groups["trace_total"], FUNNEL_FIELDS, days, pair, pinned)
+    for sku, profile in pinned.items():
+        totals = [r["Created"] for r in weekly[sku]]
+        profile["sales_by_scheme"] = sales_by_scheme(daily[sku], days, pair, scope[2])
+        profile["created_by_scheme"] = market.created_by_scheme(daily[sku], days, pair, scope, item_totals=totals)
+
+
+def analyze(groups, days, pair, macros, codes, full, offset, scope, ids):
     categories, lists = [], []
     inspected = [[], []]
     for code, control, items, active in observations(groups, days, macros, codes):
@@ -190,6 +308,12 @@ def analyze(groups, days, pair, macros, codes, full, offset):
         lists.append(profiles)
     totals = [market.aggregate(week, ("Qty", "GP", "FactRows")) for week in inspected]
     ordered = list(interleave(lists))
+    if ids:
+        by_id = {p["key"]: p for p in ordered}
+        check(set(ids) <= by_id.keys(), "Запрошенный товар отсутствует в факте выбранных МАКРО")
+        pinned = {sku: by_id.pop(sku) for sku in ids}
+        trace_sources(groups, days, pair, scope, pinned)
+        ordered = [*pinned.values(), *by_id.values()]
     check(offset < len(ordered), "Нет товаров по указанному смещению")
     page = ordered[offset:offset+MAX_ITEMS]
     for profile in page:

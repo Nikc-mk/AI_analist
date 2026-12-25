@@ -9,8 +9,8 @@ LIMIT = 10000
 SALES = ("Revenue", "GP", "Qty", "Cost")
 MACRO_FIELDS = ("Revenue", "GP", "FactRows", "RawRevenue", "RawGP")
 ORDER_FIELDS = ("OrderedQty", "RawOrderedQty", "OrderedRows", "PairedRows")
-DAY_FIELDS = (*SALES, "Created", "FactRows", "CompleteRows", "FunnelRows", "CreatedRows",
-              "RawCreated", "BlankCreatedRows", *ORDER_FIELDS)
+FUNNEL_FIELDS = ("Created", "FunnelRows", "CreatedRows", "RawCreated", "BlankCreatedRows", *ORDER_FIELDS)
+DAY_FIELDS = (*SALES, "Created", "FactRows", "CompleteRows", *FUNNEL_FIELDS[1:])
 TOTAL_FIELDS = (*DAY_FIELDS, *("Raw" + k for k in SALES), "Markup", "Price",
                 "FunnelEmpty", "QtyWithoutAmountRows")
 HISTORY_FIELDS = (*MACRO_FIELDS, "CompleteRows")
@@ -18,6 +18,7 @@ FIELDS = {"scope": (), "total": TOTAL_FIELDS, "day": DAY_FIELDS, "macro": MACRO_
           "hist_total": HISTORY_FIELDS, "hist_day": HISTORY_FIELDS, "hist_macro": HISTORY_FIELDS}
 DETAIL_FIELDS = (*SALES, "FactRows", "CompleteRows", *("Raw" + k for k in SALES))
 DRILL_FIELDS = {**FIELDS, "detail": DETAIL_FIELDS, "item": DETAIL_FIELDS}
+TRACE_FIELDS = {**DRILL_FIELDS, "trace_total": FUNNEL_FIELDS, "trace": DAY_FIELDS}
 DAY_KEY = "DayKey"
 KEY_FLAGS = ("SchemeBlank", "CabinetBlank")
 COLUMNS = ("Kind", *DIMS, DAY_KEY, MACRO, *TOTAL_FIELDS, *KEY_FLAGS)
@@ -28,7 +29,7 @@ def parameters(request, *, drill=False):
     optional = {"output_mode"}
     if drill:
         required.add("inspect_macros")
-        optional.add("item_offset")
+        optional.update(("item_offset", "inspect_items"))
     if not isinstance(request, dict) or not required <= request.keys() <= required | optional:
         raise ValueError
     if drill:
@@ -36,6 +37,11 @@ def parameters(request, *, drill=False):
         if (not isinstance(codes, list) or not 1 <= len(codes) <= 3 or not all(map(valid_name, codes))
                 or len(set(codes)) != len(codes) or type(offset) is not int or not 0 <= offset < LIMIT):
             raise ValueError
+        if "inspect_items" in request:
+            ids = request["inspect_items"]
+            if (offset or not isinstance(ids, list) or not 1 <= len(ids) <= 3 or not all(map(valid_name, ids))
+                    or len(set(ids)) != len(ids)):
+                raise ValueError
     if request.get("output_mode", "percent_only") not in ("percent_only", "full"):
         raise ValueError
     channel, market = request["channel"], request["market"]
@@ -57,13 +63,13 @@ def comparison_windows(days):
             for k, dates in (("weekdays", weekdays), ("calendar", calendar), ("trend", trend))}
 
 
-def query(scope, days, codes=()):
+def query(scope, days, codes=(), ids=()):
     # Both weekly controls, daily facts and macros use the same named cabinets.
     channel, market, schemes = scope
     dims = {k: f"'Справочник кабинеты'[{k}]" for k in DIMS}
     dims.update({DAY: "'Календарь'[Дата]", MACRO: f"'Справочник товар'[{MACRO}]"})
     columns = (*COLUMNS, ITEM) if codes else COLUMNS
-    parts = DRILL_FIELDS if codes else FIELDS
+    parts = TRACE_FIELDS if ids else DRILL_FIELDS if codes else FIELDS
     variables = []
     filters = []
     for name, key, values in zip(("Channel", "Market", "Scheme"), DIMS[:3], ((channel,), (market,), schemes)):
@@ -82,6 +88,10 @@ def query(scope, days, codes=()):
         dims[ITEM] = f"'Справочник товар'[{ITEM}]"
         names = ", ".join('"' + code.replace('"', '""') + '"' for code in codes)
         variables.append(f"VAR __Focus = TREATAS({{{names}}}, {dims[MACRO]})")
+    if ids:
+        # Item IDs can be text or integers on the wire. Preserve leading zeros in text.
+        names = ", ".join('"' + sku.replace('"', '""') + '"' for sku in ids)
+        variables.append(f'VAR __Products = FILTER(VALUES({dims[ITEM]}), ({dims[ITEM]} & "") IN {{{names}}})')
 
     def window(i, j, dates=days):
         def literal(d):
@@ -133,7 +143,7 @@ def query(scope, days, codes=()):
         # UNION matches by position. Keep a single ordered schema, with BLANK
         # placeholders outside SUMMARIZECOLUMNS so they cannot create empty groups.
         values = {"Kind": f'"{kind}"', **fields}
-        if kind in ("scope", "day", "hist_day"):
+        if kind in ("scope", "day", "hist_day", "trace"):
             # Observe the actual dimension keys before UNION and serialization.
             for flag, key in zip(KEY_FLAGS, DIMS[2:], strict=True):
                 values[flag] = f"IF(ISBLANK({fields[key]}), 1, 0)"
@@ -156,6 +166,8 @@ def query(scope, days, codes=()):
                   "hist_total": (*DIMS[:2], DAY), "hist_day": (*DIMS, DAY), "hist_macro": macro_keys}
     if codes:
         breakdowns.update(detail=macro_keys, item=(*macro_keys, ITEM))
+    if ids:
+        breakdowns.update(trace_total=(*macro_keys, ITEM), trace=(*DIMS, DAY, MACRO, ITEM))
     for kind, keys in breakdowns.items():
         group = {k: dims[k] for k in keys}
         values = {k: f"[__{k}]" for k in parts[kind]}
@@ -169,6 +181,8 @@ def query(scope, days, codes=()):
         selected = roster_filters if kind == "scope" else filters
         if kind in ("detail", "item"):
             selected = [*filters, "__Focus"]
+        if kind in ("trace", "trace_total"):
+            selected = [*filters, "__Focus", "__Products"]
         variables.append(f"VAR {name} = " + call("SUMMARIZECOLUMNS", *group.values(), *selected, *dates, *expressions))
         branches.append(call("SELECTCOLUMNS", name, *project(kind, group | values)))
     return "EVALUATE\n" + "\n".join(variables) + "\nRETURN\n" + call("UNION", *branches)

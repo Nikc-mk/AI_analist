@@ -59,6 +59,11 @@ export default Plugin.define({
               items: { type: "string", minLength: 1, maxLength: 150 },
               description: "Точные непустые коды из macro.profiles для детализации, не фильтр площадки.",
             },
+            inspect_items: {
+              type: "array", minItems: 1, maxItems: 3, uniqueItems: true,
+              items: { type: "string", minLength: 1, maxLength: 150 },
+              description: "Для проверки гипотезы по схемам: точные key из профилей товаров выбранных МАКРО. Только при нулевом смещении. Продажи и воронка товара сверяются независимо, итог площадки не фильтруется.",
+            },
             item_offset: itemOffset,
           },
         },

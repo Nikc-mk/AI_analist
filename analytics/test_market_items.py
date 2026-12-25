@@ -4,6 +4,7 @@ from fractions import Fraction
 import json
 from random import Random
 import unittest
+from unittest.mock import patch
 
 from .test_market import COLUMNS, REQUEST, fixture, independent_funnels, ordered_funnels, rows, update
 
@@ -29,6 +30,45 @@ def item_fixture(codes=("A", "B"), end=date(2026, 12, 20)):
         part = control.copy()
         part[0], part[-1] = "item", item
         data["rows"].extend((control, part))
+    data["row_count"] = len(data["rows"])
+    return data
+
+
+def traced_fixture():
+    """All A sales move from C&C to DBS. Both sources have ordered units."""
+    data = ordered_funnels(item_fixture())
+    for r in rows(data, "day"):
+        day = r[5]
+        # 3 operations/day; keep both cabinets in the market throughout.
+        if day <= 20261213:
+            if r[3] == "DBS":
+                update(r, Revenue=15, GP=5, Qty=0, Cost=15)
+            else:
+                update(r, Revenue=85, GP=25, Qty=2, Cost=60)
+        else:
+            if r[3] == "DBS":
+                update(r, Revenue=110, GP=8, Qty=2, Cost=80)
+            else:
+                update(r, Revenue=40, GP=25, Qty=1, Cost=30)
+        used = rows(data, "item", DayKey=day, **{"МАКРО код": "A"})[0]
+        part = r.copy()
+        part[0], part[6], part[-1] = "trace", "A", used[-1]
+        if (day > 20261213) == (r[3] == "DBS"):
+            update(part, **{k: used[COLUMNS.index(k)] for k in ("Revenue", "GP", "Qty", "Cost")},
+                   FactRows=1, CompleteRows=1)
+        else:
+            update(part, Revenue=None, GP=None, Qty=None, Cost=None, FactRows=None, CompleteRows=None)
+        # One filled row per cabinet in this example. Keep the controls consistent.
+        data["rows"].append(part)
+        if r[3] == "C&C":
+            control = part.copy()
+            control[0] = "trace_total"
+            qty, amount = (12, 125) if day <= 20261213 else (9, 150)
+            update(control, **{"Схема работы": None, "Кабинет": None}, CabinetBlank=None, SchemeBlank=None,
+                   Revenue=None, GP=None, Qty=None, Cost=None, FactRows=None, CompleteRows=None,
+                   Created=amount, RawCreated=amount, OrderedQty=qty, RawOrderedQty=qty,
+                   OrderedRows=2, PairedRows=2, CreatedRows=2, FunnelRows=2)
+            data["rows"].append(control)
     data["row_count"] = len(data["rows"])
     return data
 
@@ -65,6 +105,223 @@ class MarketItems(unittest.TestCase):
             return data if data is not None else item_fixture(codes)
 
         return investigate(REQUEST | {"inspect_macros": list(codes)} | options, fetch)
+
+    def test_orders_can_span_both_weeks_when_sales_do_not(self):
+        data = traced_fixture()
+        # All recorded orders are for "repeat", including days without a sale.
+        for r in rows(data, "trace") + rows(data, "trace_total"):
+            if r[-1] != "repeat":
+                update(r, Revenue=None, GP=None, Qty=None, Cost=None, FactRows=None, CompleteRows=None)
+            r[-1] = "repeat"
+        opts = dict(market="OZON", inspect_items=["repeat"])
+        result = self.run_case(data, **opts)
+        self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+        p = result["item_profiles"]["profiles"][0]
+        self.assertEqual(p["active_days"], [4, 4])
+        cc, dbs = [p["created_by_scheme"][s] for s in ("C&C", "DBS")]
+        self.assertEqual(cc["ordered_qty"], [70, 35])
+        self.assertEqual(dbs["ordered_qty"], [14, 28])
+        self.assertEqual((cc["created_unit_growth_pct"], dbs["created_unit_growth_pct"]), (60, 40))
+        self.assertEqual((cc["created_contribution_pp"], dbs["created_contribution_pp"]), (-16, 36))
+        self.assertEqual(p["sales_by_scheme"]["C&C"]["daily_gp_contribution_pp"], [None]*3 + [-9.52]*4)
+        self.assertEqual(p["sales_by_scheme"]["DBS"]["daily_gp_contribution_pp"], [None]*3 + [3.81]*4)
+        self.assertEqual(cc["daily_created_contribution_pp"], [-2.29]*7)
+        data["rows"].reverse()
+        self.assertEqual(result, self.run_case(data, **opts))
+        # Losing one quantity makes the week unavailable, not zero. Money still agrees.
+        for kind in ("day", "trace"):
+            update(rows(data, kind, DayKey=20261207, Кабинет="cab-a")[0],
+                   OrderedQty=None, RawOrderedQty=None, OrderedRows=None, PairedRows=None)
+        update(rows(data, "trace_total", DayKey=20261207)[0], OrderedQty=2, RawOrderedQty=2, OrderedRows=1, PairedRows=1)
+        update(rows(data, "total", DayKey=20261213)[0], OrderedQty=74, RawOrderedQty=74, OrderedRows=13, PairedRows=13)
+        cc = self.run_case(data, **opts)["item_profiles"]["profiles"][0]["created_by_scheme"]["C&C"]
+        self.assertEqual(cc["ordered_qty"], [None, 35])
+        self.assertIsNone(cc["created_unit_growth_pct"])
+        self.assertEqual(cc["created_growth_pct"], -20)
+
+    def test_yd_four_sales_schemes_two_funnel_sources_and_sparse_amounts(self):
+        data = item_fixture()
+        for r in rows(data, "day"):
+            # B sells in the rotating cabinet; C&C records the shared funnel.
+            current = r[5] > 20261213
+            shared = r[3] == "C&C"
+            if shared:
+                update(r, Revenue=125 if current else 75, GP=13 if current else 25)
+            else:
+                update(r, Revenue=25, GP=20 if current else 5)
+            part = r.copy()
+            part[0], part[6], part[-1] = "trace", "B", "id-B"
+            if shared:
+                update(part, Revenue=None, GP=None, Qty=None, Cost=None, FactRows=None, CompleteRows=None)
+                control = part.copy()
+                control[0] = "trace_total"
+                update(control, **{"Схема работы": None, "Кабинет": None}, CabinetBlank=None, SchemeBlank=None)
+                data["rows"].append(control)
+            data["rows"].append(part)
+        # A recorded funnel event without an amount is distinct from no event.
+        for kind in ("day", "trace"):
+            update(rows(data, kind, Кабинет="cab-d")[0], FunnelRows=1, BlankCreatedRows=1)
+        day = rows(data, "trace", Кабинет="cab-d")[0][5]
+        update(rows(data, "trace_total", DayKey=day)[0], FunnelRows=2, BlankCreatedRows=1)
+        update(rows(data, "total")[0], FunnelRows=8, BlankCreatedRows=1)
+        data["row_count"] = len(data["rows"])
+        result = self.run_case(data, inspect_items=["id-B"])
+        self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+        p = result["item_profiles"]["profiles"][0]
+        self.assertEqual(set(p["sales_by_scheme"]), {"DBS", "C&C", "FBS", "express"})
+        self.assertEqual(p["sales_by_scheme"]["C&C"]["qty"], [None, None])
+        self.assertEqual(p["sales_by_scheme"]["FBS"]["qty"], [3, 3])
+        self.assertEqual(set(p["created_by_scheme"]), {"C&C", "express"})
+        self.assertEqual(p["created_by_scheme"]["C&C"]["created_contribution_pp"], 20)
+        express = p["created_by_scheme"]["express"]
+        self.assertEqual(sum(express["funnel_source_counts"]), 1)
+        self.assertEqual(sum(express["source_counts"]), 0)
+        self.assertIsNone(express["created_contribution_pp"])
+
+    def test_pinned_ids_text_integer_budget_and_cabinet_subsets(self):
+        data = traced_fixture()
+        for r in data["rows"]:
+            r[-1] = {"repeat": 123, "out": "00123", "in": 'id"1'}.get(r[-1], r[-1])
+        ids = ["00123", 'id"1', "123"]
+        opts = dict(market="OZON", inspect_items=ids)
+        result = self.run_case(data, **opts)
+        self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+        self.assertIn('IN {"00123", "id""1", "123"}', self.calls[0][1])
+        self.assertEqual([p["key"] for p in result["item_profiles"]["profiles"][:3]], ids)
+        with patch("analytics.weekly_market.MAX_BYTES", 8192):
+            small = self.run_case(data, **opts)
+            self.assertEqual((small["status"], small["step"]), ("BLOCKED", "output"))
+            self.assertNotIn("item_profiles", small)
+        # A duplicated funnel event cannot pass by modifying its item control too.
+        for kind in ("trace", "trace_total"):
+            r = rows(data, kind)[0]
+            update(r, FunnelRows=r[COLUMNS.index("FunnelRows")]+1, BlankCreatedRows=1)
+        self.assertEqual(self.run_case(data, **opts)["status"], "BLOCKED")
+
+    def test_pins_beyond_first_page_sales_without_orders_and_blank_cabinets(self):
+        data = extra_items(traced_fixture(), [0]*100)
+        data["rows"] = [r for r in data["rows"] if not r[0].startswith("trace") or r[-1] == "repeat"]
+        for day in (20261213, 20261220):
+            part = rows(data, "item", DayKey=day)[-1].copy()
+            part[0] = "trace"
+            update(part, **{"Схема работы": "C&C"}, Кабинет="cab-a", CabinetBlank=0, SchemeBlank=0,
+                   RawQty=None, RawCost=None, RawGP=None, RawRevenue=None)
+            extra = part.copy()
+            update(extra, Кабинет=None, CabinetBlank=1, GP=9654321)
+            data["rows"].extend((part, extra))
+        data["row_count"] = len(data["rows"])
+        result = self.run_case(data, market="OZON", inspect_items=["item-099", "repeat"])
+        self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+        page = result["item_profiles"]
+        self.assertEqual(page["count"], 104)
+        self.assertLess(page["shown"], 104)
+        self.assertIsNone(page["next_offset"])
+        self.assertEqual([p["key"] for p in page["profiles"][:2]], ["item-099", "repeat"])
+        first = page["profiles"][0]
+        self.assertEqual(first["sales_by_scheme"]["C&C"]["qty"], [0, 0])
+        self.assertEqual(first["sales_by_scheme"]["C&C"]["gp_contribution_pp"], 0)
+        self.assertEqual(first["created_by_scheme"]["C&C"]["daily_ordered_qty"], [None]*14)
+        self.assertNotIn("9654321", json.dumps(result))
+
+    def test_targeted_item_trace_retains_the_market_and_independent_funnel_days(self):
+        data = traced_fixture()
+        for mode in ("full", "percent_only"):
+            result = self.run_case(data, market="OZON", output_mode=mode, inspect_items=["in", "repeat", "out"])
+            self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+            self.assertEqual(len(self.calls), 1)
+            query = self.calls[0][1]
+            self.assertEqual(query.count("EVALUATE"), 1)
+            self.assertEqual(query.count("__Products"), 3)
+            for k in ("day", "macro", "hist_day", "detail", "item", "trace_total", "trace"):
+                branch = query.split("VAR __"+k+"Rows = ")[1].split("\n)")[0]
+                self.assertEqual("__Products" in branch, k.startswith("trace"))
+                self.assertIn("__CabinetFilter", branch)
+                if k.startswith("trace"):
+                    self.assertIn("__Focus", branch)
+                    self.assertIn("SUM('Воронка общая МП'[order_qty])", branch)
+                    self.assertIn("SUM('Воронка общая МП'[order_amount])", branch)
+            self.assertTrue(result["checks"]["item_sources"])
+            self.assertEqual(result["totals"]["qty"], [14, 21])
+            self.assertEqual(result["macro"]["count"], 4)
+            self.assertEqual(result["item_profiles"]["count"], 4)
+            new, repeat, out, other = result["item_profiles"]["profiles"]
+            self.assertEqual([p["key"] for p in (new, repeat, out, other)], ["in", "repeat", "out", "id-B"])
+            self.assertNotIn("sales_by_scheme", other)
+            self.assertNotIn("created_by_scheme", other)
+            cc, dbs = [repeat["sales_by_scheme"][s] for s in ("C&C", "DBS")]
+            self.assertEqual(cc["qty"], [4, None])
+            self.assertEqual(dbs["qty"], [None, 8])
+            self.assertEqual(cc["daily_qty"], [None]*3+[1]*4+[None]*7)
+            self.assertEqual((cc["gp_contribution_pp"], dbs["gp_contribution_pp"]), (-38.1, 15.24))
+            self.assertEqual(repeat["created_by_scheme"]["C&C"]["daily_ordered_qty"], [None]*3+[10]*4+[None]*3+[5]*4)
+            self.assertIsNone(repeat["created_by_scheme"]["DBS"]["ordered_qty_growth_pct"])
+            self.assertNotRegex(json.dumps(result), 'cab-|private-version|"(trace_total|trace)": *\\[')
+            if mode == "percent_only":
+                self.assertNotRegex(json.dumps(result), '"(gp|revenue|unit_gp|created_revenue|rows)":')
+
+    def test_trace_blocks_missing_days_unknown_items_bad_controls_and_wrong_scope(self):
+        opts = dict(market="OZON", inspect_items=["in", "repeat", "out"])
+        for kind, change in (("trace_total", dict(RawCreated=9654321)), ("trace", dict(Qty=99)),
+                             ("trace", dict(Кабинет="unlisted")), ("trace", dict(Кабинет="B2B-private")),
+                             ("trace", {"Схема работы":"express"}), ("trace", {"МАКРО код":"B"}),
+                             ("trace", dict(OrderedQty=4, RawOrderedQty=4)), ("trace", None), ("trace_total", None)):
+            data = traced_fixture()
+            r = rows(data, kind)[0]
+            if change is not None:
+                update(r, **change)
+            else:
+                data["rows"].remove(r)
+                data["row_count"] -= 1
+            result = self.run_case(data, **opts)
+            self.assertEqual(result["status"], "BLOCKED", (kind, change))
+            self.assertFalse({"totals", "item_profiles", "macro", "created_by_scheme"} & result.keys())
+            self.assertNotRegex(json.dumps(result), 'unlisted|private|9654321')
+        self.assertEqual(self.run_case(traced_fixture(), market="OZON", inspect_items=["repeat"])["status"], "BLOCKED")
+        for bad in ([], ["x"]*2, ["a", "b", "c", "d"], [1], [" "], ["a\nb"], None, "x"):
+            self.assertEqual(self.run_case(inspect_items=bad)["step"], "input")
+            self.assertFalse(self.calls)
+        self.assertEqual(self.run_case(inspect_items=["x"], item_offset=1)["step"], "input")
+        self.assertFalse(self.calls)
+
+    def test_blank_funnel_event_does_not_hide_corrupted_complete_order_subsets(self):
+        opts = dict(market="OZON", inspect_items=["repeat", "in", "out"])
+        for field in ("OrderedQty", "Created"):
+            data = traced_fixture()
+            update(rows(data, "day")[0], FunnelRows=2, BlankCreatedRows=1)
+            update(rows(data, "total")[0], FunnelRows=15, BlankCreatedRows=1)
+            self.assertEqual(self.run_case(data, **opts)["status"], "PRELIMINARY")
+            for kind in ("trace", "trace_total"):
+                r = rows(data, kind)[0]
+                value = r[COLUMNS.index(field)] + 1
+                update(r, **{field: value, "Raw"+field: value})
+            self.assertEqual(self.run_case(data, **opts)["status"], "BLOCKED", field)
+
+    def test_trace_checks_deltas_and_unrounded_percentage_points(self):
+        opts = dict(market="OZON", inspect_items=["repeat", "in", "out"])
+        for small_base in (False, True):
+            data = traced_fixture()
+            if small_base:
+                # The market base drops from 210 to 1. A cent is now one percentage point.
+                update(rows(data, "total")[0], GP=1, RawGP=1, Markup=1/525)
+                update(rows(data, "macro", DayKey=20261213)[2], GP=-204, RawGP=-204)
+                update(rows(data, "day", DayKey=20261213, Кабинет="cab-a")[0], GP=-184)
+            self.assertEqual(self.run_case(data, **opts)["status"], "PRELIMINARY")
+            update(rows(data, "trace", DayKey=20261213, Кабинет="cab-a")[0], GP=19.99)
+            if not small_base:
+                update(rows(data, "trace", DayKey=20261220, Кабинет="cab-b")[0], GP=8.01)
+            bad = self.run_case(data, **opts)
+            self.assertEqual(bad["status"], "BLOCKED", small_base)
+            self.assertNotIn("item_profiles", bad)
+
+    def test_item_funnel_raw_control_tolerance_does_not_accumulate(self):
+        data = traced_fixture()
+        opts = dict(market="OZON", inspect_items=["repeat", "in", "out"])
+        for day in (20261213, 20261212):
+            update(rows(data, "trace", DayKey=day, Кабинет="cab-a")[0], Created=100.01)
+            update(rows(data, "trace_total", DayKey=day)[0], Created=125.01)
+            result = self.run_case(data, **opts)
+            self.assertEqual(result["status"], "PRELIMINARY" if day == 20261213 else "BLOCKED")
+        self.assertNotIn("item_profiles", result)
 
     def test_market_and_items_share_one_reconciled_run(self):
         result = self.run_case()

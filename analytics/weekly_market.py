@@ -8,7 +8,7 @@ import sys
 
 import knowledge
 from . import p1
-from .market_dax import (COLUMNS, DAY_KEY, DRILL_FIELDS, FIELDS, KEY_FLAGS, LIMIT, ORDER_FIELDS, SALES, TOTAL_FIELDS,
+from .market_dax import (COLUMNS, DAY_KEY, DRILL_FIELDS, FIELDS, KEY_FLAGS, LIMIT, ORDER_FIELDS, SALES, TOTAL_FIELDS, TRACE_FIELDS,
                          comparison_windows, parameters, query)
 from .seasonality import compare, growth
 from .scope import UNAVAILABLE_FUNNEL, DataVersionError, blank_cabinet, check_version, is_b2b, valid_name
@@ -50,7 +50,7 @@ def validate_funnel(row, kind):
     filled, blanks = row["CreatedRows"], row["BlankCreatedRows"]
     created, raw = row["Created"], row["RawCreated"]
     if funnel is None:
-        if kind != "day" or any(row[k] is not None for k in (*FUNNEL, "BlankCreatedRows", *ORDER_FIELDS)):
+        if kind not in ("day", "trace") or any(row[k] is not None for k in (*FUNNEL, "BlankCreatedRows", *ORDER_FIELDS)):
             raise FunnelBlock(f"Воронка общая МП: отсутствует счётчик FunnelRows в части {kind}")
         return
     # COUNT and COUNTBLANK partition the same rows. Only an empty count can
@@ -82,14 +82,14 @@ def validate_facts(row, kind):
         check(sales and sales > 0 and all(row[k] is not None for k in FIELDS[kind]), "Неполный факт МАКРО")
     else:
         if sales is None:
-            check(kind == "day" and row["CompleteRows"] is None and all(row[k] is None for k in SALES),
+            check(kind in ("day", "trace") and row["CompleteRows"] is None and all(row[k] is None for k in SALES),
                   f"Нет подтверждения строк продаж FactRows в части {kind}")
         else:
             check(sales > 0 and sales == row["CompleteRows"],
                   f"Проверьте счётчики продаж FactRows и CompleteRows в части {kind}")
             check(all(row[k] is not None for k in SALES), f"Неполные меры продаж в части {kind}")
         check(sales or row["FunnelRows"], "Нет строк источника за день")
-    if kind != "day":
+    if kind not in ("day", "trace"):
         for key in (("Revenue", "GP") if kind == "macro" else SALES):
             raw = row["Raw" + key]
             check(raw is not None, "Нет контроля " + key)
@@ -174,9 +174,9 @@ def scope_checks(rows, scope):
     return checks, None
 
 
-def split(data, scope, days, counts, diagnostics, codes=()):
+def split(data, scope, days, counts, diagnostics, codes=(), ids=()):
     channel, market, _ = scope
-    fields = DRILL_FIELDS if codes else FIELDS
+    fields = TRACE_FIELDS if ids else DRILL_FIELDS if codes else FIELDS
     groups = {k: {} for k in fields}
     calendar = {day.strftime("%Y%m%d"): day for day in days}
     historical = {d.strftime("%Y%m%d"): d for period in comparison_windows(days).values() for d in period}
@@ -190,10 +190,10 @@ def split(data, scope, days, counts, diagnostics, codes=()):
         check(kind in groups, "Неизвестная часть ответа")
         if kind not in ("scope", "day"):
             check((row[DIMS[0]], row[DIMS[1]]) == (channel, market), "Изменился канал или маркетплейс")
-            if kind == "hist_day":
-                check(not key_issue(row[DIMS[2]], row["SchemeBlank"], scope[2]), "История: неверная схема")
+            if kind in ("hist_day", "trace"):
+                check(not key_issue(row[DIMS[2]], row["SchemeBlank"], scope[2]), "Неверная схема в части " + kind)
                 check(key_issue(row[DIMS[3]], row["CabinetBlank"]) in (None, "dax_blank", "empty"),
-                      "История: неверный кабинет")
+                      "Неверный кабинет в части " + kind)
             else:
                 check(all(row[k] is None for k in KEY_FLAGS), "Лишний признак ключа в части " + kind)
     if issue:
@@ -203,11 +203,11 @@ def split(data, scope, days, counts, diagnostics, codes=()):
     for row in rows:
         kind = row["Kind"]
         scheme, cabinet = row[DIMS[2]], row[DIMS[3]]
-        if kind not in ("scope", "day", "hist_day"):
+        if kind not in ("scope", "day", "hist_day", "trace"):
             check(scheme is None and cabinet is None, "Лишний фильтр кабинета или схемы")
-        if kind not in ("macro", "hist_macro", "detail", "item"):
+        if kind not in ("macro", "hist_macro", "detail", "item", "trace", "trace_total"):
             check(row[MACRO] is None, "Лишний фильтр МАКРО")
-        if kind != "item":
+        if kind not in ("item", "trace", "trace_total"):
             check(row.get(ITEM) is None, "Лишний фильтр товара")
         value = row[DAY_KEY]
         if kind == "scope":
@@ -222,14 +222,18 @@ def split(data, scope, days, counts, diagnostics, codes=()):
             check(day is not None, f"DayKey вне заданных недель в части {kind}")
             if kind in ("total", "hist_total"):
                 key = day
-            elif kind in ("macro", "hist_macro", "detail", "item"):
+            elif kind in ("macro", "hist_macro", "detail", "item", "trace", "trace_total"):
                 key = (day, macro_code(row))
-                if kind in ("detail", "item"):
+                if kind in ("detail", "item", "trace", "trace_total"):
                     check(key[1] in codes, "В детализации есть незапрошенный МАКРО")
-                if kind == "item":
+                if kind in ("item", "trace", "trace_total"):
                     sku = row[ITEM]
                     check(valid_name(sku) or (type(sku) is int and abs(sku) < 2**53), "Некорректный ключ товара")
                     key = (*key, str(sku))
+                    if kind in ("trace", "trace_total"):
+                        check(str(sku) in ids, "В разрезе схем есть незапрошенный товар")
+                    if kind == "trace":
+                        key = (*key, scheme, cabinet)
             else:
                 key = (day, scheme, cabinet)
         check(key not in groups[kind], "Дубликат в части " + kind)
@@ -245,7 +249,7 @@ def split(data, scope, days, counts, diagnostics, codes=()):
                 row[name] = value if integer else Decimal(str(value))
         # Check the wire shape even for excluded rows, but never let them
         # supply a day of coverage, a funnel source or any contribution.
-        if kind in ("day", "hist_day") and blank_cabinet(cabinet):
+        if kind in ("day", "hist_day", "trace") and blank_cabinet(cabinet):
             continue
         groups[kind][key] = row
         counts[kind] += 1
@@ -314,15 +318,19 @@ def reconcile(rows, control, fields):
         match(value, control[key], key)
 
 
-def created_by_scheme(groups, days, pair, scope):
+def created_by_scheme(daily, days, pair, scope, *, item_totals=None):
     """Compare recorded sources. A day without an amount is not a zero-order day."""
     channel, market, schemes = scope
     if (channel, market) == ("CL", "YD"):
         schemes = CL_YD_FUNNEL
-    by_day = defaultdict(list)
-    for (day, scheme, _), row in groups["day"].items():
+    by_day, sources = defaultdict(list), Counter()
+    for (day, scheme, _), row in daily.items():
+        if scheme not in schemes and row["Created"]:
+            raise FunnelBlock(f"CL YD: ненулевой созданный оборот на {scheme}. Проверьте привязку воронки.")
         if scheme not in schemes and row["OrderedQty"]:
             raise FunnelBlock(f"CL YD: ненулевое количество заказанных штук на {scheme}. Проверьте привязку воронки.")
+        if row["FunnelRows"]:
+            sources[scheme, day] += 1
         if row["CreatedRows"]:
             by_day[scheme, day].append(row)
 
@@ -357,8 +365,11 @@ def created_by_scheme(groups, days, pair, scope):
             created_growth_pct=rounded(growth(*money)), created_contribution_pp=rounded(contributions[-1]),
             daily_created_growth_pct=[rounded(growth(a, b)) for a, b in comparisons],
             daily_created_contribution_pp=[rounded(contribution(a, b)) for a, b in comparisons])
+        if item_totals is not None:
+            result[scheme]["funnel_source_counts"] = [sources[scheme, day] for day in days]
     if None not in contributions:
-        expected = growth(pair[0]["Created"], pair[1]["Created"])
+        expected = (growth(pair[0]["Created"], pair[1]["Created"]) if item_totals is None
+                    else contribution(*item_totals))
         if abs(sum(contributions) - expected) > Decimal("0.01"):
             raise FunnelBlock("Не сходятся вклады схем в изменение созданного оборота площадки")
     return result
@@ -378,10 +389,6 @@ def controls(groups, scope, days):
                 sources_by_scheme[scheme][int(day >= days[7])].add(cabinet)
     check(all(all(weeks) for weeks in sources["FactRows"].values()),
           "Нет подтверждения продаж по схеме за одну из недель")
-    if (channel, market) == ("CL", "YD"):
-        for scheme, weeks in sources["Created"].items():
-            if scheme not in CL_YD_FUNNEL and any(weeks):
-                raise FunnelBlock(f"CL YD: ненулевой созданный оборот на {scheme}. Проверьте привязку воронки.")
     for (day, code), row in groups["macro"].items():
         by_day[day].append(row)
         by_code[code][int(day >= days[7])].append(row)
@@ -537,7 +544,9 @@ def bounded(result, cards):
         if page:
             page["shown"] = len(page["profiles"])
             end = page["offset"] + page["shown"]
-            page["next_offset"] = end if end < page["count"] else None
+            # Pinned products change the ordering. An offset in this view
+            # cannot safely be reused in an ordinary page.
+            page["next_offset"] = end if end < page["count"] and not result["checks"].get("item_sources") else None
             for category in page["categories"]:
                 shown = [p for p in page["profiles"] if p["macro_key"] == category["key"]]
                 category["shown"] = len(shown)
@@ -554,7 +563,8 @@ def bounded(result, cards):
             result["rules"] = {key: cards[key].status for key in result["rules"]}
             result["limits"].append("Тексты правил не поместились. Прочти карточки по ID в knowledge/cards.")
         while not fits():
-            check(page and page["shown"] > 1, "Размер сводки всех МАКРО превышает лимит инструмента.")
+            check(page and page["shown"] > 1 and "sales_by_scheme" not in page["profiles"][-1],
+                  "Размер сводки всех МАКРО и запрошенных товаров превышает лимит инструмента.")
             page["profiles"].pop()
     return result
 
@@ -564,12 +574,14 @@ def investigate(request, fetch, *, item_analysis=None):
     full = isinstance(request, dict) and request.get("output_mode") == "full"
     mode = "full" if full else "percent_only"
     drill = item_analysis is not None
-    counts = dict.fromkeys(DRILL_FIELDS if drill else FIELDS, 0)
+    trace = drill and isinstance(request, dict) and "inspect_items" in request
+    counts = dict.fromkeys(TRACE_FIELDS if trace else DRILL_FIELDS if drill else FIELDS, 0)
     groups = None
     diagnostics = {}
     try:
         scope, days = parameters(request, drill=drill)
         codes = request["inspect_macros"] if drill else ()
+        ids = request.get("inspect_items", ())
         step = "knowledge"
         cards = knowledge.load()
         check(knowledge.index(cards) == (knowledge.ROOT / "INDEX.md").read_text(encoding="utf-8"),
@@ -588,10 +600,10 @@ def investigate(request, fetch, *, item_analysis=None):
             required.add("ECOM-01")
         check(required <= rules.keys(), "Не хватает обязательных правил")
         step = "market"
-        data = fetch(step, query(scope, days, codes), LIMIT)
+        data = fetch(step, query(scope, days, codes, ids), LIMIT)
         check(isinstance(data, dict), "MCP: неверный формат ответа")
         check_version(set(), data.get("data_version"))
-        groups = split(data, scope, days, counts, diagnostics, codes)
+        groups = split(data, scope, days, counts, diagnostics, codes, ids)
         # Do not let a sales error in the first returned row hide a missing
         # funnel in the other week. The two sources have independent controls.
         for kind in ("total", "day"):
@@ -602,7 +614,7 @@ def investigate(request, fetch, *, item_analysis=None):
                 validate_facts(row, kind)
         step = "reconcile"
         pair, macros, info = controls(groups, scope, days)
-        created = created_by_scheme(groups, days, pair, scope)
+        created = created_by_scheme(groups["day"], days, pair, scope)
         step = "coverage"
         macro = profiles(pair, macros, full)
         step = "history"
@@ -636,8 +648,12 @@ def investigate(request, fetch, *, item_analysis=None):
             result["limits"].extend(cl_funnel_limits(scope[1], scope[2], result["funnel_checks"]))
         if drill:
             step = "items"
-            result["item_profiles"] = item_analysis(groups, days, pair, macros, codes, full, request.get("item_offset", 0))
+            result["item_profiles"] = item_analysis(groups, days, pair, macros, codes, full,
+                                                    request.get("item_offset", 0), scope, ids)
             result["checks"]["item_totals"] = True
+            if ids:
+                result["checks"]["item_sources"] = True
+                result["limits"].append("Запрошенные товары показаны первыми, без продолжения страницы. sales_by_scheme — продажи, created_by_scheme — воронка товара. Вклады к недельным базам площадки по соответствующей мере. Не складывай итог с его частями.")
             result["limits"].extend([
                 "Товары сверены целиком. Вклады в п.п. относятся к площадке. Доли потерь и роста — внутри МАКРО до компенсаций. share относится ко всему отбору selected, на странице из него показано shown_selected.",
                 "daily у товара: qty за четырнадцать дней, темпы и вклад в изменение валовой прибыли площадки за семь пар одинаковых дней недели. Порядок дат — periods.",
@@ -655,13 +671,13 @@ def investigate(request, fetch, *, item_analysis=None):
     except (Block, DataVersionError) as exc:
         reason = str(exc)
     except (ValueError, KeyError, TypeError, OSError, ArithmeticError):
-        reason = {"input": ("Проверьте срез, дату, режим, от одного до трёх кодов МАКРО и смещение." if drill else
+        reason = {"input": ("Проверьте срез, дату, режим, коды МАКРО и товаров. Для товаров по схемам нужно нулевое смещение." if drill else
                             "Проверьте канал, маркетплейс, дату и режим. Дополнительные фильтры запрещены."),
                   "knowledge": "Проверьте карточки и указатель.", "market": "Проверьте формат ответа MCP.",
                   "items": "Не сошлась сверка товаров.",
                   "history": "Не сошлась сверка истории.",
                   "coverage": "Не сошлась сверка покрытия МАКРО."}.get(step, "Не удалось сверить обзор.")
-    reason = reason.replace("hist_", "hist ")
+    reason = reason.replace("hist_", "hist ").replace("trace_total", "trace total")
     if not reason or not all(c.isalpha() or c in " ,.:()−-" for c in reason):
         reason = "Проверка не пройдена. См. этап сверки."
     return dict(status="BLOCKED", output_mode=mode, step=step, reason=reason, row_counts=counts, **diagnostics)
