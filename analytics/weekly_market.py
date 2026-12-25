@@ -19,7 +19,7 @@ COUNTS = ("FactRows", "CompleteRows", "FunnelRows", "CreatedRows", "BlankCreated
 FUNNEL = ("Created", "RawCreated", "FunnelRows", "CreatedRows")
 ADDITIVE = (*SALES, "FactRows", *FUNNEL)
 BRIDGE = ("Revenue", "GP", "FactRows")
-RATIOS = {"Buyout": ("Revenue", "Created"), "Markup": ("GP", "Cost"), "Price": ("Revenue", "Qty")}
+RATIOS = {"Markup": ("GP", "Cost"), "Price": ("Revenue", "Qty")}
 
 
 class FunnelBlock(Block):
@@ -30,7 +30,7 @@ def match(actual, expected, key, tolerance=MONEY_TOLERANCE):
     if key in (*COUNTS, "Qty"):
         tolerance = 0
     if abs(actual - expected) > tolerance:
-        if key in (*FUNNEL, "Buyout"):
+        if key in FUNNEL:
             raise FunnelBlock(f"Невязка {key}: детализация расходится с контролем")
         raise Discrepancy(key, actual - expected)
 
@@ -83,8 +83,7 @@ def validate_facts(row, kind):
     if kind == "total":
         for key, (numer, denom) in RATIOS.items():
             if bool(row[denom]) != (row[key] is not None):
-                error = FunnelBlock if key == "Buyout" else Block
-                raise error(("Нет меры " if row[denom] else "Ожидался пустой результат ") + key)
+                raise Block(("Нет меры " if row[denom] else "Ожидался пустой результат ") + key)
             if row[denom]:
                 # The cube returns fractions, not display percentages (0.01 pp).
                 match(row[key], row[numer] / row[denom], key,
@@ -242,7 +241,6 @@ def funnel_checks(groups, days, *, totals_only=False):
             funnel_rows=total["FunnelRows"], created_rows=total["CreatedRows"],
             blank_created_rows=total["BlankCreatedRows"], qty_without_amount_rows=total["QtyWithoutAmountRows"],
             created_present=total["Created"] is not None, raw_created_present=total["RawCreated"] is not None,
-            buyout_present=total["Buyout"] is not None,
             sales_rows_complete=bool(total["FactRows"]) and total["FactRows"] == total["CompleteRows"],
             sales_days=None, funnel_days=None, created_days=None,
         )
@@ -354,10 +352,9 @@ def overview(pair, full):
             display = float if key == "Qty" else rounded
             result[name] = [display(a), display(b)]
             result["delta_" + name] = display(delta)
-    for key, name in (("Buyout", "buyout"), ("Markup", "markup")):
-        a, b = [100 * v[key] if v[RATIOS[key][1]] > 0 else None for v in pair]
-        result[name + "_pct"] = [rounded(a), rounded(b)]
-        result[name + "_change_pp"] = rounded(b - a) if a is not None and b is not None else None
+    a, b = [100 * v["Markup"] if v["Cost"] > 0 else None for v in pair]
+    result["markup_pct"] = [rounded(a), rounded(b)]
+    result["markup_change_pp"] = rounded(b - a) if a is not None and b is not None else None
     result["gp_minus_revenue_growth_pp"] = rounded(growth_gap(rates))
     return result
 
@@ -444,7 +441,7 @@ def investigate(request, fetch):
               "Указатель базы знаний устарел")
         # Curated prose may contain monetary examples. Only IDs and controlled
         # status labels belong to the external verification format.
-        rules = {c.id: c.body if full else c.status for c in knowledge.select(cards, *scope[:2], ["sales", "buyout"])}
+        rules = {c.id: c.body if full else c.status for c in knowledge.select(cards, *scope[:2], ["sales", "funnel"])}
         required = {"MP-01", "WEEK-01", "SALES-01", "GP-01", "FUN-01", "FUN-02", "TMZ-01"}
         if scope[:2] == ("CL", "YD"):
             required.add("CL-YD-001")
@@ -477,9 +474,9 @@ def investigate(request, fetch):
                       totals=overview(pair, full), macro=macro, rules=rules,
                       limits=["Предварительная сверка. Закрытие периодов и финансовый допуск не подтверждены.",
                               "Обе недели в одном запросе. Не объединять результаты разных запусков.",
-                              "Выкупаемость — отношение оборотов за период, не доля выкупленных заказов одной когорты.",
+                              "Заказы могут быть доставлены позже закрытия недели. Сравни обороты отдельно. Не рассчитывай и не оценивай выкупаемость по неделям или разнице темпов.",
                               "ВП факт API до расходов на РК. Оценочная себестоимость влияет на расчёт наценки, но ею нельзя объяснять ВП.",
-                              "Снижение наценки или выкупаемости само по себе не доказывает причину динамики ВП.",
+                              "Снижение наценки само по себе не доказывает причину динамики ВП.",
                               "growth_gap_contribution_pp — вклад МАКРО в рост ВП минус вклад в рост оборота. Сравни отдельно с потерями ВП.",
                               "detected — техническое наблюдение в карточке, не признак ошибки данных.",
                               "Проценты и средняя цена при неположительном знаменателе не интерпретируются.",
@@ -490,7 +487,7 @@ def investigate(request, fetch):
         if "shows" in info["unavailable_funnel_fields"]:
             result["limits"].append("WB: общие показы недоступны. CTR и конверсии от показов не рассчитывать.")
         if scope[0] == "CL":
-            result["limits"].append("CL: created_schemes — место записи общего созданного оборота, не его принадлежность схеме. Выкупаемость только по паре после сверки охвата.")
+            result["limits"].append("CL: created_schemes — место записи общего созданного оборота, не его принадлежность схеме. Сверь охват каждого оборота отдельно.")
         return bounded(result)
     except FunnelBlock as exc:
         reason = str(exc)

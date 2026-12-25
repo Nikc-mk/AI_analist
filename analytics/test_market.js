@@ -33,7 +33,8 @@ test("one Build call returns both weeks and all macros without amounts by defaul
   expect(result.status).toBe("PRELIMINARY")
   expect(result.output_mode).toBe("percent_only")
   expect(result.totals).toMatchObject({ revenue_growth_pct: 50, gp_growth_pct: 10, created_revenue_growth_pct: 20,
-    average_price_growth_pct: 0, buyout_change_pp: 20, markup_change_pp: -10, qty: [14, 21] })
+    average_price_growth_pct: 0, markup_change_pp: -10, qty: [14, 21] })
+  expect(JSON.stringify(result)).not.toMatch(/"buyout[^"]*":/)
   expect(result.macro.profiles).toHaveLength(4)
   expect(result.macro.profiles.find(p => p.key === "A").growth_gap_contribution_pp).toBe(-90)
   expect(calls).toHaveLength(1)
@@ -48,6 +49,8 @@ test("full uses the same statement; private source metadata never enters the sum
   expect(full.status).toBe("PRELIMINARY")
   expect(full.totals.average_price).toEqual([50, 50])
   expect(full.totals.created_revenue).toEqual([875, 1050])
+  expect(normal.calls[0].query).not.toMatch(/Выкупаемость|Buyout/)
+  expect(JSON.stringify(full)).not.toMatch(/"buyout[^"]*":/)
   expect(JSON.stringify(full)).not.toMatch(/PRIVATE_|private-version|cab-a|EVALUATE/)
   const relative = await privateRun.run({ output_mode: "percent_only" })
   expect(relative.status).toBe("PRELIMINARY")
@@ -122,6 +125,7 @@ test("a missing weekly funnel counter returns only safe checks from the same SSA
     },
   })
   expect(result.reason).toContain("FunnelRows")
+  expect(result.funnel_checks.base).not.toHaveProperty("buyout_present")
   expect(JSON.stringify(result)).not.toMatch(/9654321|PRIVATE_|cab-a|private-version|"(rows|totals|profiles|Created|RawCreated)":/)
 })
 
@@ -131,7 +135,7 @@ test("sparse amounts reconcile once; quantity without an amount blocks without d
   const result = await run({ output_mode: "percent_only" })
   expect(calls).toHaveLength(1)
   expect(result).toMatchObject({
-    status: "PRELIMINARY", totals: { created_revenue_growth_pct: 20, buyout_pct: [80, 100] },
+    status: "PRELIMINARY", totals: { created_revenue_growth_pct: 20, revenue_growth_pct: 50 },
     funnel_checks: {
       base: { funnel_rows: 70, created_rows: 14, blank_created_rows: 56, qty_without_amount_rows: 0,
         funnel_sources: 2, amount_sources: 1, created_sources: 1, created_schemes: ["C&C"] },

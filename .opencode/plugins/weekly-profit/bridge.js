@@ -55,7 +55,7 @@ function validScopeChecks(checks) {
 }
 
 function validFunnelChecks(checks, totalsOnly) {
-  const flags = ["created_present", "raw_created_present", "buyout_present", "sales_rows_complete"]
+  const flags = ["created_present", "raw_created_present", "sales_rows_complete"]
   const counters = ["funnel_rows", "created_rows", "blank_created_rows", "qty_without_amount_rows"]
   const days = ["sales_days", "funnel_days", "created_days"]
   const sources = ["funnel_sources", "amount_sources", "created_sources"]

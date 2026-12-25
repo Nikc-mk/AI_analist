@@ -12,7 +12,7 @@ REQUEST = dict(channel="CL", market="YD", end_date="2026-12-20")
 COLUMNS = ("Kind", "Канал", "Маркетплейс", "Схема работы", "Кабинет", "DayKey", "МАКРО код",
            "Revenue", "GP", "Qty", "Cost", "Created", "FactRows", "CompleteRows", "FunnelRows",
            "CreatedRows", "RawCreated", "BlankCreatedRows", "RawRevenue", "RawGP", "RawQty", "RawCost",
-           "Buyout", "Markup", "Price", "FunnelEmpty", "QtyWithoutAmountRows",
+           "Markup", "Price", "FunnelEmpty", "QtyWithoutAmountRows",
            "SchemeBlank", "CabinetBlank")
 
 
@@ -35,7 +35,7 @@ def fixture(end_date=date(2026, 12, 20)):
         rev, gp, qty, cost, orders = (150, 33, 3, 110, 150) if w else (100, 30, 2, 75, 125)
         add("total", end, Revenue=7*rev, GP=7*gp, Qty=7*qty, Cost=7*cost, Created=7*orders,
             RawRevenue=7*rev, RawGP=7*gp, RawQty=7*qty, RawCost=7*cost, RawCreated=7*orders,
-            Buyout=rev/orders, Markup=gp/cost, Price=rev/qty,
+            Markup=gp/cost, Price=rev/qty,
             FactRows=21, CompleteRows=21, FunnelRows=7, CreatedRows=7, FunnelEmpty=0, QtyWithoutAmountRows=0)
         for i in range(7):
             d = end - timedelta(days=i)
@@ -105,8 +105,8 @@ class Market(unittest.TestCase):
         self.assertEqual(t["gp"], [210, 231])
         self.assertEqual(t["qty"], [14, 21])
         self.assertEqual(t["average_price"], [50, 50])
-        self.assertEqual(t["buyout_pct"], [80, 100])
-        self.assertEqual(t["buyout_change_pp"], 20)
+        self.assertNotIn("buyout_pct", t)
+        self.assertNotIn("buyout_change_pp", t)
         self.assertEqual(t["markup_pct"], [40, 30])
         self.assertEqual(t["markup_change_pp"], -10)
         self.assertEqual(t["gp_minus_revenue_growth_pp"], -40)
@@ -140,7 +140,7 @@ class Market(unittest.TestCase):
         self.assertEqual(scope["sales_cabinets_by_scheme"], {s:[1,1] for s in ("C&C","DBS","express","FBS")})
         self.assertEqual(scope["created_cabinets_by_scheme"], {"C&C":[1,1],"DBS":[0,0],"express":[0,0],"FBS":[0,0]})
         self.assertEqual(scope["funnel_cabinets_by_scheme"], scope["created_cabinets_by_scheme"])
-        self.assertEqual(result["totals"]["buyout_pct"], [80,100])
+        self.assertEqual(result["totals"]["created_revenue_growth_pct"], 20)
         self.assertEqual(result["macro"], self.run_case()["macro"])
         blank = rows(data, "scope", Кабинет=None)[0]
         update(blank, GP=0)
@@ -239,10 +239,25 @@ class Market(unittest.TestCase):
                     section = q.split(f"VAR __{part}Rows = ")[1].split("\n)")[0]
                     self.assertIn("__CabinetFilter", section)
                 for measure in ("Оборот факт API, руб", "Оборот созданный API, руб", "Прибыль валовая факт API, руб",
-                                "Оборот факт API, шт", "Выкупаемость факт API, %", "Наценка API, %", "Средняя цена"):
+                                "Оборот факт API, шт", "Наценка API, %", "Средняя цена"):
                     self.assertIn(f"[{measure}]", q)
-                for unsafe in ("TOPN", "Товар_Но", "по РК", "План продажи", "Остатки", "cab-a"):
+                for unsafe in ("TOPN", "Товар_Но", "по РК", "План продажи", "Остатки", "cab-a", "Выкупаемость", "Buyout"):
                     self.assertNotIn(unsafe, q)
+
+    def test_late_orders_change_created_revenue_without_a_weekly_buyout_signal(self):
+        for mode in ("full", "percent_only"):
+            baseline = self.run_case(output_mode=mode)
+            data = fixture()
+            # Extra orders on Sunday; delivery may fall outside the two-week window.
+            update(rows(data, "day", DayKey=20261220, Кабинет="cab-a")[0], Created=500, RawCreated=500)
+            update(rows(data, "total", DayKey=20261220)[0], Created=1400, RawCreated=1400)
+            result = self.run_case(data, output_mode=mode)
+            self.assertEqual(result["status"], "PRELIMINARY", result)
+            self.assertEqual(result["totals"]["created_revenue_growth_pct"], 60)
+            self.assertEqual(result["totals"]["revenue_growth_pct"], 50)
+            self.assertEqual(result["macro"], baseline["macro"])
+            self.assertNotRegex(json.dumps(result), r'"buyout[^"]*":')
+            self.assertEqual(len(self.calls), 1)
 
     def test_manual_controls_use_the_same_cabinet_filter_as_the_market(self):
         from .scope import RETAIL_FILTER
@@ -345,7 +360,7 @@ class Market(unittest.TestCase):
         data = fixture()
         data["rows"].sort(key=lambda row: row[0] != "total")
         update(data["rows"][0], FunnelEmpty=1, FunnelRows=None, CreatedRows=None,
-               Created=None, RawCreated=None, Buyout=None)
+               Created=None, RawCreated=None)
         update(rows(data, "scope")[0], Кабинет=None, CabinetBlank=1)
         update(rows(data, "day")[0], **{"Схема работы": "private", "Кабинет": "cab-a ", "GP": 9654321})
         update(rows(data, "day")[1], **{"Схема работы": None})
@@ -424,7 +439,7 @@ class Market(unittest.TestCase):
         data = fixture()
         data["rows"].sort(key=lambda row: row[0] != "total")
         update(data["rows"][0], FunnelEmpty=1, FunnelRows=None, CreatedRows=None,
-               Created=None, RawCreated=None, Buyout=None)
+               Created=None, RawCreated=None)
         for r in rows(data, "day", Кабинет="cab-a")[:7]:
             update(r, FunnelRows=None, CreatedRows=None, Created=None, RawCreated=None)
         result = self.run_case(data)
@@ -436,13 +451,13 @@ class Market(unittest.TestCase):
         self.assertEqual(checks["base"], dict(empty=True, funnel_rows=None, created_rows=None,
                          blank_created_rows=None, qty_without_amount_rows=0,
                          amount_sources=0, created_sources=0, funnel_schemes=[], amount_schemes=[], created_schemes=[],
-                         created_present=False, raw_created_present=False, buyout_present=False,
+                         created_present=False, raw_created_present=False,
                          sales_rows_complete=True, sales_days=7, funnel_days=0, created_days=0, funnel_sources=0))
         self.assertEqual(checks["current"], dict(empty=False, funnel_rows=7, created_rows=7,
                          blank_created_rows=None, qty_without_amount_rows=0,
                          amount_sources=1, created_sources=1, funnel_schemes=["C&C"], amount_schemes=["C&C"],
                          created_schemes=["C&C"],
-                         created_present=True, raw_created_present=True, buyout_present=True,
+                         created_present=True, raw_created_present=True,
                          sales_rows_complete=True, sales_days=7, funnel_days=7, created_days=7, funnel_sources=1))
         self.assertEqual(len(self.calls), 1)
         query = self.calls[0][1]
@@ -564,7 +579,7 @@ class Market(unittest.TestCase):
         self.assert_blocked(data)
         data = sparse_fixture()
         update(rows(data, "day", Кабинет="cab-a")[0], Created=None, RawCreated=None, CreatedRows=None, BlankCreatedRows=6)
-        update(rows(data, "total")[0], CreatedRows=12, BlankCreatedRows=58, Created=750, RawCreated=750, Buyout=700/750)
+        update(rows(data, "total")[0], CreatedRows=12, BlankCreatedRows=58, Created=750, RawCreated=750)
         result = self.run_case(data)
         self.assertEqual(result["status"], "BLOCKED")
         base = result["funnel_checks"]["base"]
@@ -584,7 +599,7 @@ class Market(unittest.TestCase):
         self.assertEqual(self.run_case(data)["funnel_checks"]["base"]["funnel_sources"], 2)
 
     def test_all_direct_measures_and_denominators_are_checked(self):
-        for name in ("RawRevenue", "RawGP", "RawQty", "RawCost", "RawCreated", "Markup", "Buyout", "Price"):
+        for name in ("RawRevenue", "RawGP", "RawQty", "RawCost", "RawCreated", "Markup", "Price"):
             data = fixture()
             update(rows(data, "total")[0], **{name: 7654321})
             self.assert_blocked(data)
@@ -594,7 +609,7 @@ class Market(unittest.TestCase):
             update(rows(data, "macro")[0], RawGP=value)
             self.assert_blocked(data)
         data = fixture()
-        update(rows(data, "total")[0], Markup="0,4001", RawGP="210,0100", Buyout="0.8000")
+        update(rows(data, "total")[0], Markup="0,4001", RawGP="210,0100")
         self.assertEqual(self.run_case(data)["status"], "PRELIMINARY")
         for name, value in [("RawQty", 14.001), ("Markup", 0.40011), ("RawGP", 210.01001)]:
             invalid = fixture()
@@ -621,23 +636,22 @@ class Market(unittest.TestCase):
             update(r, GP=20.005, RawGP=20.005)
         self.assert_blocked(data)
 
-    def test_zero_denominator_negative_quantity_and_buyout_over_one_hundred(self):
+    def test_zero_cost_negative_quantity_and_zero_created_base(self):
         data = fixture()
         for r in rows(data, "day", Кабинет="cab-a")[:7]:
             update(r, Created=0, RawCreated=0, Cost=-10, Qty=-2)
-        update(rows(data, "total")[0], Created=0, RawCreated=0, Buyout=None, Cost=0, RawCost=0,
+        update(rows(data, "total")[0], Created=0, RawCreated=0, Cost=0, RawCost=0,
                Markup=None, Qty=-7, RawQty=-7, Price=-100)
         for r in rows(data, "day", Кабинет="cab-a")[7:]:
             update(r, Created=120, RawCreated=120)
-        update(rows(data, "total")[1], Created=840, RawCreated=840, Buyout=1.25)
+        update(rows(data, "total")[1], Created=840, RawCreated=840)
         t = self.run_case(data, output_mode="full")["totals"]
-        self.assertEqual(t["buyout_pct"], [None, 125])
+        self.assertEqual(t["created_revenue"], [0, 840])
         self.assertEqual(t["markup_pct"], [None, 30])
         self.assertEqual(t["average_price"], [None, 50])
-        for k in ("qty_growth_pct", "created_revenue_growth_pct", "average_price_growth_pct",
-                  "markup_change_pp", "buyout_change_pp"):
+        for k in ("qty_growth_pct", "created_revenue_growth_pct", "average_price_growth_pct", "markup_change_pp"):
             self.assertIsNone(t[k])
-        update(rows(data, "total")[0], Buyout=0)
+        update(rows(data, "total")[0], Markup=0)
         self.assert_blocked(data)
 
     def test_only_order_cabinet_keeps_created_turnover_without_adding_sales(self):
@@ -649,7 +663,9 @@ class Market(unittest.TestCase):
         update(row, FactRows=None, CompleteRows=None, Revenue=None, Qty=None, GP=None, Cost=None)
         data["rows"].append(other)
         data["row_count"] += 1
-        self.assertEqual(self.run_case(data)["totals"]["buyout_pct"], [80, 100])
+        totals = self.run_case(data, output_mode="full")["totals"]
+        self.assertEqual(totals["created_revenue"], [875, 1050])
+        self.assertEqual(totals["revenue"], [700, 1050])
 
     def test_default_does_not_report_any_monetary_field(self):
         r = self.run_case()
@@ -712,7 +728,7 @@ class Market(unittest.TestCase):
             result = self.run_case(data, market=market)
             self.assertEqual(result["status"], "PRELIMINARY", result)
             self.assertEqual(result["scope"]["created_cabinets_by_scheme"], {"C&C":[2,1], "DBS":[0,0]})
-            self.assertEqual(result["totals"]["buyout_pct"], [80,100])
+            self.assertEqual(result["totals"]["created_revenue_growth_pct"], 20)
             for r in rows(data, "scope", Кабинет="cab-c") + rows(data, "day", Кабинет="cab-c"):
                 r[3] = "DBS"
             self.assert_blocked(data, market=market)

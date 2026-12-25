@@ -17,7 +17,7 @@ profit — ВП, маржа, МАКРО · sales — продажи, оборо�
 | [PLAN-01](cards/PLAN-01.md) | planning | * | * | * | critical | confirmed |
 | [SALES-01](cards/SALES-01.md) | profit, sales, planning, buyout, advertising | * | * | * | critical | confirmed |
 | [TMZ-01](cards/TMZ-01.md) | inventory, profit, sales | * | * | * | critical | confirmed |
-| [WEEK-01](cards/WEEK-01.md) | sales | * | * | * | critical | confirmed |
+| [WEEK-01](cards/WEEK-01.md) | sales, funnel, buyout | * | * | * | critical | confirmed |
 | [ADS-01](cards/ADS-01.md) | advertising | * | * | * | normal | detected |
 | [ECOM-01](cards/ECOM-01.md) | * | ЕКОМ | * | * | normal | confirmed |
 | [FBO-01](cards/FBO-01.md) | inventory | * | * | FBO | normal | detected |

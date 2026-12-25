@@ -8,7 +8,7 @@ SALES = ("Revenue", "GP", "Qty", "Cost")
 MACRO_FIELDS = ("Revenue", "GP", "FactRows", "RawRevenue", "RawGP")
 DAY_FIELDS = (*SALES, "Created", "FactRows", "CompleteRows", "FunnelRows", "CreatedRows",
               "RawCreated", "BlankCreatedRows")
-TOTAL_FIELDS = (*DAY_FIELDS, *("Raw" + k for k in SALES), "Buyout", "Markup", "Price",
+TOTAL_FIELDS = (*DAY_FIELDS, *("Raw" + k for k in SALES), "Markup", "Price",
                 "FunnelEmpty", "QtyWithoutAmountRows")
 FIELDS = {"scope": (), "total": TOTAL_FIELDS, "day": DAY_FIELDS, "macro": MACRO_FIELDS}
 DAY_KEY = "DayKey"
@@ -57,7 +57,7 @@ def query(scope, days):
     measures.update({f"Raw{k}": f"CALCULATE(SUM('Продажи'[{col}]), {counted})"
                      for k, col in SOURCE_COLUMNS.items()})
     measures.update(Created="[Оборот созданный API, руб]", RawCreated="SUM('Воронка общая МП'[order_amount])",
-                    Buyout="[Выкупаемость факт API, %]", Markup="[Наценка API, %]", Price="[Средняя цена]",
+                    Markup="[Наценка API, %]", Price="[Средняя цена]",
                     FactRows=f"CALCULATE(COUNTROWS('Продажи'), {counted})",
                     CompleteRows=f"CALCULATE(COUNTROWS('Продажи'), {counted}, {populated})",
                     FunnelRows="COUNTROWS('Воронка общая МП')", CreatedRows="COUNT('Воронка общая МП'[order_amount])",

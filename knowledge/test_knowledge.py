@@ -38,6 +38,14 @@ class Coverage(unittest.TestCase):
         self.assertIn("DAX-001", ids)
         self.assertIn("CL-YD-001", ids)
 
+    def test_weekly_restriction_is_visible_when_asking_about_buyout_directly(self):
+        cards = load()
+        for channel, market in (("CL", "YD"), ("ЕКОМ", "WB"), ("ЕКОМ", "OZON")):
+            for topics in (["buyout"], ["funnel"], ["sales", "funnel"]):
+                selected = select(cards, channel, market, topics)
+                self.assertIn(cards["WEEK-01"], selected)
+                self.assertIn(cards["FUN-01"], selected)
+
     def test_api_history_applies_to_sales_and_metrics_using_actual_sales(self):
         cards = load()
         for channel, market, scheme in [("CL", "YD", "DBS"), ("ЕКОМ", "WB", "FBO"),
