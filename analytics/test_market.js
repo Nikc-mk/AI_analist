@@ -34,7 +34,8 @@ test("market item drill verifies the whole pair and releases only item profiles 
   const { run, calls, actions, updates } = fixture(items, bridge.weeklyMarketItems)
   const result = await run({ inspect_macros: ["A", "B"] })
   expect(result).toMatchObject({ status: "PRELIMINARY", output_mode: "percent_only", checks: { item_totals: true },
-    item_profiles: { count: 4, shown: 4 }, macro: { count: 4 } })
+    item_profiles: { count: 4, shown: 4 }, totals: { unit_gp_growth_pct: -26.67 },
+    macro: { count: 4, gp_bridge: { declines_pp: -56.67, selected_pp: -56.67, offsets_pp: 66.67 } } })
   expect(actions.map(([name]) => name)).toEqual(["weekly_market_items", "read", "read", "shell", "ssas_execute_query"])
   expect(actions[1][1]).toContain("analytics/market_items.py")
   expect(calls).toHaveLength(1)
@@ -81,7 +82,8 @@ test("one Build call returns both weeks and all macros without amounts by defaul
   expect(result.output_mode).toBe("percent_only")
   expect(result.seasonality.calendar).toMatchObject({ status: "incomplete", days: [0, 0] })
   expect(result.totals).toMatchObject({ revenue_growth_pct: 50, gp_growth_pct: 10, created_revenue_growth_pct: 20,
-    average_price_growth_pct: 0, markup_change_pp: -10, qty: [14, 21] })
+    average_price_growth_pct: 0, unit_gp_growth_pct: -26.67, markup_change_pp: -10, qty: [14, 21] })
+  expect(result.macro.gp_bridge).toEqual({ declines_pp: -56.67, selected_pp: -56.67, offsets_pp: 66.67 })
   expect(JSON.stringify(result)).not.toMatch(/"buyout[^"]*":/)
   expect(result.macro.profiles).toHaveLength(4)
   expect(result.macro.profiles.find(p => p.key === "A").growth_gap_contribution_pp).toBe(-90)
@@ -341,6 +343,9 @@ test("unexpected diagnostic fields from a damaged market worker never reach the 
       { seasonality: undefined },
       { seasonality: { ...history, calendar: { ...history.calendar, gp_yoy_pct: [9654321, null] } } },
       { seasonality: { ...history, trend: { ...history.trend, raw: "PRIVATE_VALUE" } } },
+      { totals: { ...verified.totals, unit_gp_growth_pct: "PRIVATE_VALUE" } },
+      { macro: { ...macro, gp_bridge: { ...macro.gp_bridge, raw: 9654321 } } },
+      { macro: { ...macro, gp_bridge: { declines_pp: -10, selected_pp: -13, offsets_pp: 20 } } },
       { macro: { ...macro, profiles: macro.profiles.map(p => ({ ...p, calendar_gp_prior: "PRIVATE_VALUE" })) } },
       { macro: { ...macro, profile_fields: ["key", "prior_gp"], profiles: macro.profiles.map(p => [p.key, 9654321]) } },
     ]) {

@@ -11,7 +11,7 @@ from .market_dax import (COLUMNS, DAY_KEY, DRILL_FIELDS, FIELDS, KEY_FLAGS, LIMI
                          comparison_windows, parameters, query)
 from .seasonality import compare, growth
 from .scope import UNAVAILABLE_FUNNEL, DataVersionError, blank_cabinet, check_version, is_b2b, valid_name
-from .weekly import (Block, Discrepancy, check, exchange,
+from .weekly import (Block, Discrepancy, check, economics, exchange,
                      macro_code, numeric_cell, rounded, send, table_rows)
 from .weekly_dax import DIMS, ITEM, MACRO, MONEY_TOLERANCE
 from .weekly_output import MAX_BYTES
@@ -387,13 +387,17 @@ def overview(pair, full):
     result["markup_pct"] = [rounded(a), rounded(b)]
     result["markup_change_pp"] = rounded(b - a) if a is not None and b is not None else None
     result["gp_minus_revenue_growth_pp"] = rounded(growth_gap(rates))
+    # Use the same unrounded ratios and positive quantity checks as the item drill.
+    metrics = economics([(r["Revenue"], r["Cost"], r["GP"], r["Qty"]) for r in pair])
+    result["unit_gp_growth_pct"] = metrics["unit_gp_growth_pct"]
     return result
 
 
 def profiles(pair, parts, full, *, control=None):
     # Coverage is local to this partition. All contributions use the same
     # market denominators, even when the partition is a single macro's items.
-    if control is None:
+    market_level = control is None
+    if market_level:
         control = pair
     raw = {code or "": p1.raw_change([r["GP"] if r else 0 for r in values]) for code, values in parts.items()}
     coverage = p1.loss_coverage(raw, include_subcent=True)
@@ -443,8 +447,19 @@ def profiles(pair, parts, full, *, control=None):
         match(gap_sum, expected_gap, "МАКРО: разрыв темпов роста валовой прибыли и оборота")
     check(covered >= Decimal(str(p1.TARGET)) * losses, "Недостаточно покрытия снижений валовой прибыли")
     check(coverage["share"] == (float(covered / losses) if losses else None), "Неверная доля снижений валовой прибыли")
-    return dict(count=len(details), selected=len(selected), share=coverage["share"], target=p1.TARGET,
-                profiles=details)
+    result = dict(count=len(details), selected=len(selected), share=coverage["share"], target=p1.TARGET,
+                  profiles=details)
+    if market_level:
+        # A macro's net change and the gross movements of its items are different partitions.
+        base = pair[0]["GP"]
+        result["gp_bridge"] = None
+        if base > 0:
+            gains = sum((d for d in raw.values() if d > 0), Decimal(0))
+            match(100 * (gains - losses) / base, expected_rates["GP"], "GP pp")
+            result["gp_bridge"] = dict(declines_pp=rounded(-100 * losses / base),
+                                       selected_pp=rounded(-100 * covered / base),
+                                       offsets_pp=rounded(100 * gains / base))
+    return result
 
 
 def bounded(result, cards):
@@ -537,6 +552,7 @@ def investigate(request, fetch, *, item_analysis=None):
                               p1.PROFIT_LABEL_NOTE,
                               "Доставка возможна после закрытия недели. Сравни обороты отдельно. Исключи выкупаемость из анализа и плана проверок.",
                               "Валовая прибыль до расходов на РК. Не объясняй её динамику наценкой или оценочной себестоимостью.",
+                              "Проверь каждый код по delta_gp_sign и delta_revenue_sign. В macro.gp_bridge потери declines_pp уже включают selected_pp, компенсации — offsets_pp.",
                               "Темп роста валовой прибыли минус темп оборота: gp_minus_revenue_growth_pp — свой разрыв, growth_gap_contribution_pp — вклад в разрыв площадки. Знаки могут отличаться.",
                               "До выбора МАКРО сравни недельный темп с прошлогодним (diff_pp), каждую неделю год к году (yoy_pct) и с медианой четырёх недель до базы (trend).",
                               "weekdays — сдвиг на 52 недели, calendar — те же даты. scope_changed — менялся состав продающих кабинетов, incomplete — не все дни. Один аналог не доказывает норму.",

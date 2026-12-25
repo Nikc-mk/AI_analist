@@ -52,9 +52,15 @@ function validMarketCounts(counts, drill) {
     Object.values(counts).reduce((a, b) => a + b, 0) <= 10000
 }
 
-function validMarketProfiles({ seasonality, macro }, mode) {
+function validMarketProfiles({ seasonality, macro, totals }, mode) {
   if (!seasonality || Object.keys(seasonality).length !== 3 ||
       !Array.isArray(macro?.profiles) || !macro.count || macro.count !== macro.profiles.length) return false
+  if (!scalar(totals?.unit_gp_growth_pct) || !scalar(totals.gp_growth_pct)) return false
+  const flow = macro.gp_bridge
+  if (totals.gp_growth_pct === null) {
+    if (flow !== null) return false
+  } else if (!exact(flow, { declines_pp: Number.isFinite, selected_pp: Number.isFinite, offsets_pp: Number.isFinite }) ||
+    flow.declines_pp > flow.selected_pp || flow.selected_pp > 0 || flow.offsets_pp < 0) return false
   const profile = {
     key: k => k === null || typeof k === "string",
     presence: v => ["both", "only_base", "only_current"].includes(v),

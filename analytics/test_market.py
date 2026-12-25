@@ -128,6 +128,8 @@ class Market(unittest.TestCase):
         self.assertEqual(t["markup_pct"], [40, 30])
         self.assertEqual(t["markup_change_pp"], -10)
         self.assertEqual(t["gp_minus_revenue_growth_pp"], -40)
+        # 210 / 14 -> 231 / 21, despite +10% in total gross profit.
+        self.assertEqual(t["unit_gp_growth_pct"], -26.67)
         profiles = {p["key"]: p for p in result["macro"]["profiles"]}
         self.assertEqual(set(profiles), {"A", "B", None, "new"})
         self.assertEqual(profiles["A"]["gp_growth_pct"], -60)
@@ -670,7 +672,8 @@ class Market(unittest.TestCase):
         self.assertEqual(t["created_revenue"], [0, 840])
         self.assertEqual(t["markup_pct"], [None, 30])
         self.assertEqual(t["average_price"], [None, 50])
-        for k in ("qty_growth_pct", "created_revenue_growth_pct", "average_price_growth_pct", "markup_change_pp"):
+        for k in ("qty_growth_pct", "created_revenue_growth_pct", "average_price_growth_pct",
+                  "unit_gp_growth_pct", "markup_change_pp"):
             self.assertIsNone(t[k])
         update(rows(data, "total")[0], Markup=0)
         self.assert_blocked(data)
@@ -859,6 +862,30 @@ class Market(unittest.TestCase):
                 p = profiles([base, pair[1]], {"A": [base, pair[1]]}, False)
                 self.assertIsNone(p["profiles"][0]["growth_gap_contribution_pp"])
 
+    def test_macro_bridge_separates_declines_from_gap_and_selected_subset(self):
+        from decimal import Decimal as D
+        from .weekly_market import profiles
+
+        def part(rev, gp):
+            return dict(Revenue=D(rev), GP=D(gp))
+
+        # A and B both fall. C grows more slowly than its revenue. D improves
+        # from a negative base, so its growth rate cannot classify the change.
+        pair = [part(1000, 100), part(1000, 97)]
+        codes = {"A": [part(300, 30), part(240, 21)], "B": [part(200, 20), part(190, 19)],
+                 "C": [part(400, 55), part(470, 59)], "D": [part(100, -5), part(100, -2)]}
+        result = profiles(pair, codes, False)
+        a, b, c, d = result["profiles"]
+        self.assertEqual(a["delta_gp_sign"], -1)
+        self.assertFalse(b["in_loss_selection"])
+        self.assertEqual((c["delta_gp_sign"], c["growth_gap_contribution_pp"]), (1, -3))
+        self.assertIsNone(d["gp_growth_pct"])
+        self.assertEqual(result["gp_bridge"], dict(declines_pp=-10, selected_pp=-9, offsets_pp=7))
+        self.assertEqual(result["share"], .9)
+        for start in (0, -1):
+            series = [part(100, start), part(100, 2)]
+            self.assertIsNone(profiles(series, {"A": series}, False)["gp_bridge"])
+
     def test_slower_decline_within_macro_can_still_widen_market_gap(self):
         from decimal import Decimal as D
         from .weekly_market import profiles
@@ -895,12 +922,14 @@ class Market(unittest.TestCase):
         m = profiles(total, detail, False)
         self.assertEqual(m["selected"], 3)
         self.assertEqual(m["share"], 1)
+        self.assertEqual(m["gp_bridge"], dict(declines_pp=-.04, selected_pp=-.04, offsets_pp=0))
         self.assertEqual([p["delta_gp_sign"] for p in m["profiles"]], [-1, -1, -1])
         a = dict(Revenue=D(300), GP=D("100.0041"))
         control = dict(Revenue=D(300), GP=D("100.0131"))
         m = profiles([control, control], {"A": [a, a]}, False)
         self.assertIsNone(m["share"])
         self.assertEqual(m["selected"], 0)
+        self.assertEqual(m["gp_bridge"], dict(declines_pp=0, selected_pp=0, offsets_pp=0))
 
     def test_many_categories_stay_complete_or_fail_without_partial_output(self):
         data = fixture()
