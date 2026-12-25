@@ -61,9 +61,13 @@ def observations(groups, days, macros, codes):
         yield code, control, items, active
 
 
+def sales_metrics(pair):
+    return economics([tuple(r[k] for k in ("Revenue", "Cost", "GP", "Qty")) if r else None for r in pair])
+
+
 def metrics(pair, full):
     # Keep the cabinet pilot's rules for missing weeks, returns and positive bases.
-    values = economics([tuple(r[k] for k in ("Revenue", "Cost", "GP", "Qty")) if r else None for r in pair])
+    values = sales_metrics(pair)
     result = {k: values[k] for k in ("qty_growth_pct", "margin_pct", "margin_change_pp", "unit_gp_growth_pct")}
     result["qty"] = [float(q) if q is not None else None for q in values["qty"]]
     result["average_price_growth_pct"] = values["unit_revenue_growth_pct"]
@@ -74,6 +78,24 @@ def metrics(pair, full):
     if full:
         result.update(average_price=values["unit_revenue"], unit_gp=values["unit_gp"])
     return result
+
+
+def daily_profile(rows, days, profile, base_gp):
+    """Derive comparisons from the verified day keys, never from row order."""
+    data = [rows.get((day, profile["macro_key"], profile["key"])) for day in days]
+    qty = [float(r["Qty"]) if r else None for r in data]
+    daily = dict(qty=qty, revenue_growth_pct=[], gp_growth_pct=[], average_price_growth_pct=[],
+                 unit_gp_growth_pct=[], gp_contribution_pp=[])
+    for a, b in zip(data[:7], data[7:], strict=True):
+        values = sales_metrics((a, b))
+        for name in ("revenue_growth_pct", "gp_growth_pct", "unit_gp_growth_pct"):
+            daily[name].append(values[name])
+        daily["average_price_growth_pct"].append(values["unit_revenue_growth_pct"])
+        # As in weekly contributions, absent operations only give an empty
+        # sum in an additive delta. Neither observation nor rate is imputed.
+        delta = (b["GP"] if b else 0) - (a["GP"] if a else 0)
+        daily["gp_contribution_pp"].append(rounded(100 * delta / base_gp) if (a or b) and base_gp > 0 else None)
+    return daily
 
 
 def interleave(lists):
@@ -169,8 +191,11 @@ def analyze(groups, days, pair, macros, codes, full, offset):
     totals = [market.aggregate(week, ("Qty", "GP", "FactRows")) for week in inspected]
     ordered = list(interleave(lists))
     check(offset < len(ordered), "Нет товаров по указанному смещению")
+    page = ordered[offset:offset+MAX_ITEMS]
+    for profile in page:
+        profile["daily"] = daily_profile(groups["item"], days, profile, pair[0]["GP"])
     return dict(categories=categories, unit_gp_bridge=unit_gp_bridge(pair, totals),
-                count=len(ordered), offset=offset, profiles=ordered[offset:offset+MAX_ITEMS])
+                count=len(ordered), offset=offset, profiles=page)
 
 
 def investigate(request, fetch):

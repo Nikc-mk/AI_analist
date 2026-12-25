@@ -13,7 +13,7 @@ COLUMNS = ("Kind", "Канал", "Маркетплейс", "Схема рабо�
            "Revenue", "GP", "Qty", "Cost", "Created", "FactRows", "CompleteRows", "FunnelRows",
            "CreatedRows", "RawCreated", "BlankCreatedRows", "RawRevenue", "RawGP", "RawQty", "RawCost",
            "Markup", "Price", "FunnelEmpty", "QtyWithoutAmountRows",
-           "SchemeBlank", "CabinetBlank")
+            "SchemeBlank", "CabinetBlank", "OrderedQty", "RawOrderedQty", "OrderedRows", "PairedRows")
 
 
 def fixture(end_date=date(2026, 12, 20)):
@@ -76,6 +76,19 @@ def independent_funnels(data, market):
             amounts = (100, 80) if r[3] == "C&C" else (25, 70)
             amount = amounts[int(r[5] > base_end)]
             update(r, Created=amount, RawCreated=amount, FunnelRows=1, CreatedRows=1)
+    return data
+
+
+def ordered_funnels(data, market="OZON"):
+    """Two recorded sources: quantity halves at C&C but doubles at DBS."""
+    data = independent_funnels(data, market)
+    base_end = min(r[5] for r in rows(data, "total"))
+    for r in rows(data, "day"):
+        qty = ((10, 5) if r[3] == "C&C" else (2, 4))[r[5] > base_end]
+        update(r, OrderedQty=qty, RawOrderedQty=qty, OrderedRows=1, PairedRows=1)
+    for r in rows(data, "total"):
+        qty = 63 if r[5] > base_end else 84
+        update(r, OrderedQty=qty, RawOrderedQty=qty, OrderedRows=14, PairedRows=14)
     return data
 
 
@@ -473,11 +486,13 @@ class Market(unittest.TestCase):
         checks = result["funnel_checks"]
         self.assertEqual(checks["base"], dict(empty=True, funnel_rows=None, created_rows=None,
                          blank_created_rows=None, qty_without_amount_rows=0,
+                         ordered_rows=None, paired_rows=None, ordered_present=False, raw_ordered_present=False,
                          amount_sources=0, created_sources=0, funnel_schemes=[], amount_schemes=[], created_schemes=[],
                          created_present=False, raw_created_present=False,
                          sales_rows_complete=True, sales_days=7, funnel_days=0, created_days=0, funnel_sources=0))
         self.assertEqual(checks["current"], dict(empty=False, funnel_rows=7, created_rows=7,
                          blank_created_rows=None, qty_without_amount_rows=0,
+                         ordered_rows=None, paired_rows=None, ordered_present=False, raw_ordered_present=False,
                          amount_sources=1, created_sources=1, funnel_schemes=["C&C"], amount_schemes=["C&C"],
                          created_schemes=["C&C"],
                          created_present=True, raw_created_present=True,
@@ -810,6 +825,117 @@ class Market(unittest.TestCase):
                 # Dropping DBS from both weekly controls must still fail reconciliation.
                 update(rows(data, "total")[0], Created=700, RawCreated=700)
                 self.assert_blocked(data, **params)
+
+    def test_created_sources_separate_volume_from_value_and_keep_weekday_order(self):
+        data = ordered_funnels(fixture())
+        # Move a single unit and its amount between two nonadjacent days.
+        for day, qty, amount in ((20261214, 4, 60), (20261220, 6, 100)):
+            update(rows(data, "day", DayKey=day, Кабинет="cab-a")[0],
+                   OrderedQty=qty, RawOrderedQty=qty, Created=amount, RawCreated=amount)
+        data["rows"].reverse()
+        result = self.run_case(data, market="OZON")
+        self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+        self.assertEqual(len(self.calls), 1)
+        query = self.calls[0][1]
+        for source in ("[Оборот созданный API, шт]", "SUM('Воронка общая МП'[order_qty])",
+                       "KEEPFILTERS(NOT(ISBLANK('Воронка общая МП'[order_amount])))"):
+            self.assertEqual(query.count(source), 3)
+        sources = result["created_by_scheme"]
+        cc, dbs = sources["C&C"], sources["DBS"]
+        self.assertEqual(cc["ordered_qty"], [70, 35])
+        self.assertEqual(cc["daily_ordered_qty"], [10]*7 + [4, 5, 5, 5, 5, 5, 6])
+        self.assertEqual(cc["source_counts"], [1]*14)
+        self.assertEqual(result["funnel_checks"]["base"]["paired_rows"], 14)
+        self.assertEqual(cc["daily_created_growth_pct"], [-40] + [-20]*5 + [0])
+        self.assertEqual(cc["daily_created_contribution_pp"], [-4.57] + [-2.29]*5 + [0])
+        self.assertEqual((cc["created_growth_pct"], cc["created_contribution_pp"]), (-20, -16))
+        self.assertEqual((cc["ordered_qty_growth_pct"], cc["created_unit_growth_pct"]), (-50, 60))
+        self.assertEqual((dbs["created_growth_pct"], dbs["created_contribution_pp"]), (180, 36))
+        self.assertEqual((dbs["ordered_qty_growth_pct"], dbs["created_unit_growth_pct"]), (100, 40))
+        self.assertEqual(self.run_case(data, market="OZON", output_mode="full")["created_by_scheme"], sources)
+
+    def test_unmatched_amount_keeps_amount_but_cannot_supply_a_quantity(self):
+        data = ordered_funnels(fixture(), "WB")
+        update(rows(data, "day", DayKey=20261214, Кабинет="cab-b")[0],
+               OrderedQty=None, RawOrderedQty=None, OrderedRows=None, PairedRows=None)
+        update(rows(data, "total")[1], OrderedQty=59, RawOrderedQty=59, OrderedRows=13, PairedRows=13)
+        dbs = self.run_case(data, market="WB")["created_by_scheme"]["DBS"]
+        self.assertEqual(dbs["daily_ordered_qty"], [2]*7 + [None] + [4]*6)
+        self.assertEqual(dbs["ordered_qty"], [14, None])
+        self.assertIsNone(dbs["created_unit_growth_pct"])
+        self.assertEqual(dbs["created_growth_pct"], 180)
+        yd = self.run_case()["created_by_scheme"]
+        self.assertEqual(set(yd), {"C&C", "express"})
+        self.assertEqual(yd["express"]["source_counts"], [0]*14)
+        self.assertIsNone(yd["express"]["created_contribution_pp"])
+        self.assertIsNone(yd["express"]["created_growth_pct"])
+
+    def test_equal_filled_counts_do_not_imply_equal_sets_of_funnel_rows(self):
+        data = ordered_funnels(fixture())
+        # Two amount rows and two quantity rows but only one complete pair.
+        # On the third row, quantity is explicitly zero without an amount.
+        update(rows(data, "day", DayKey=20261207, Кабинет="cab-a")[0],
+               FunnelRows=3, CreatedRows=2, BlankCreatedRows=1, OrderedRows=2, PairedRows=1)
+        update(rows(data, "total")[0], FunnelRows=16, CreatedRows=15, BlankCreatedRows=1,
+               OrderedRows=15, PairedRows=14)
+        result = self.run_case(data, market="OZON")
+        self.assertEqual(result["status"], "PRELIMINARY")
+        cc = result["created_by_scheme"]["C&C"]
+        self.assertIsNone(cc["daily_ordered_qty"][0])
+        self.assertEqual(cc["ordered_qty"], [None, 35])
+        self.assertEqual(cc["created_contribution_pp"], -16)
+        self.assertIsNone(cc["ordered_qty_growth_pct"])
+        self.assertIsNone(cc["created_unit_growth_pct"])
+        self.assertEqual(result["funnel_checks"]["base"]["ordered_rows"], 15)
+        self.assertEqual(result["funnel_checks"]["base"]["paired_rows"], 14)
+        update(rows(data, "total")[0], PairedRows=15)
+        self.assert_blocked(data, market="OZON")
+
+    def test_cl_yd_zero_amount_does_not_authorize_misplaced_ordered_quantity(self):
+        data = fixture()
+        extra = rows(data, "day", Кабинет="cab-b")[0]
+        for qty in (0, 1):
+            update(extra, Created=0, RawCreated=0, CreatedRows=1, FunnelRows=1,
+                   OrderedQty=qty, RawOrderedQty=qty, OrderedRows=1, PairedRows=1)
+            update(rows(data, "total")[0], CreatedRows=8, FunnelRows=8,
+                   OrderedQty=qty, RawOrderedQty=qty, OrderedRows=1, PairedRows=1)
+            result = self.run_case(data)
+            self.assertEqual(result["status"], "BLOCKED" if qty else "PRELIMINARY")
+            if qty:
+                self.assertIn("DBS", result["reason"])
+                self.assertNotIn("created_by_scheme", result)
+
+    def test_zero_order_quantity_and_missing_amount_are_not_interchangeable(self):
+        data = ordered_funnels(fixture())
+        for row in rows(data, "day", Кабинет="cab-a"):
+            if row[5] < 20261214:
+                update(row, OrderedQty=0, RawOrderedQty=0, Created=0, RawCreated=0)
+        update(rows(data, "total")[0], OrderedQty=14, RawOrderedQty=14, Created=175, RawCreated=175)
+        cc = self.run_case(data, market="OZON")["created_by_scheme"]["C&C"]
+        self.assertEqual(cc["ordered_qty"], [0, 35])
+        self.assertEqual(cc["created_contribution_pp"], 320)
+        for name in ("created_growth_pct", "ordered_qty_growth_pct", "created_unit_growth_pct"):
+            self.assertIsNone(cc[name])
+        update(rows(data, "day", DayKey=20261213, Кабинет="cab-a")[0], Created=None, RawCreated=None,
+               CreatedRows=None, PairedRows=None, BlankCreatedRows=1)
+        update(rows(data, "total")[0], CreatedRows=13, PairedRows=13, BlankCreatedRows=1)
+        cc = self.run_case(data, market="OZON")["created_by_scheme"]["C&C"]
+        self.assertEqual(cc["source_counts"], [1]*6 + [0] + [1]*7)
+        self.assertEqual(cc["ordered_qty"], [None, 35])
+        self.assertIsNone(cc["created_contribution_pp"])
+        self.assertIsNone(cc["daily_created_contribution_pp"][6])
+
+    def test_inconsistent_ordered_units_or_intersection_blocks_before_output(self):
+        for kind, change in (("day", dict(RawOrderedQty=9654321)), ("day", dict(OrderedQty=None)),
+                             ("day", dict(PairedRows=0)), ("day", dict(OrderedRows=2)),
+                             ("total", dict(OrderedQty=83, RawOrderedQty=83)),
+                             ("total", dict(OrderedRows=13, PairedRows=13))):
+            data = ordered_funnels(fixture())
+            update(rows(data, kind)[0], **change)
+            result = self.run_case(data, market="OZON")
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertFalse({"created_by_scheme", "totals", "macro", "rows"} & result.keys())
+            self.assertNotIn("9654321", json.dumps(result))
 
     def test_cl_other_markets_allow_multiple_cabinets_per_scheme(self):
         for market in ("OZON", "WB"):

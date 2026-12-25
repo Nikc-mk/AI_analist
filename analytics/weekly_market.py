@@ -1,13 +1,14 @@
 """Reconcile a whole marketplace in memory, then release only the weekly overview."""
 from collections import Counter, defaultdict
 from decimal import Decimal
+from fractions import Fraction
 import json
 import re
 import sys
 
 import knowledge
 from . import p1
-from .market_dax import (COLUMNS, DAY_KEY, DRILL_FIELDS, FIELDS, KEY_FLAGS, LIMIT, SALES, TOTAL_FIELDS,
+from .market_dax import (COLUMNS, DAY_KEY, DRILL_FIELDS, FIELDS, KEY_FLAGS, LIMIT, ORDER_FIELDS, SALES, TOTAL_FIELDS,
                          comparison_windows, parameters, query)
 from .seasonality import compare, growth
 from .scope import UNAVAILABLE_FUNNEL, DataVersionError, blank_cabinet, check_version, is_b2b, valid_name
@@ -17,7 +18,8 @@ from .weekly_dax import DIMS, ITEM, MACRO, MONEY_TOLERANCE
 from .weekly_output import MAX_BYTES
 
 
-COUNTS = ("FactRows", "CompleteRows", "FunnelRows", "CreatedRows", "BlankCreatedRows", "QtyWithoutAmountRows")
+COUNTS = ("FactRows", "CompleteRows", "FunnelRows", "CreatedRows", "BlankCreatedRows", "QtyWithoutAmountRows",
+          "OrderedRows", "PairedRows")
 FUNNEL = ("Created", "RawCreated", "FunnelRows", "CreatedRows")
 ADDITIVE = (*SALES, "FactRows", *FUNNEL)
 BRIDGE = ("Revenue", "GP", "FactRows")
@@ -31,10 +33,10 @@ class FunnelBlock(Block):
 
 
 def match(actual, expected, key, tolerance=MONEY_TOLERANCE):
-    if key in (*COUNTS, "Qty", "RawQty"):
+    if key in (*COUNTS, "Qty", "RawQty", *ORDER_FIELDS):
         tolerance = 0
     if abs(actual - expected) > tolerance:
-        if key in FUNNEL:
+        if key in FUNNEL or key in ORDER_FIELDS:
             raise FunnelBlock(f"Невязка {key}: детализация расходится с контролем")
         raise Discrepancy(key, actual - expected)
 
@@ -48,7 +50,7 @@ def validate_funnel(row, kind):
     filled, blanks = row["CreatedRows"], row["BlankCreatedRows"]
     created, raw = row["Created"], row["RawCreated"]
     if funnel is None:
-        if kind != "day" or any(v is not None for v in (filled, blanks, created, raw)):
+        if kind != "day" or any(row[k] is not None for k in (*FUNNEL, "BlankCreatedRows", *ORDER_FIELDS)):
             raise FunnelBlock(f"Воронка общая МП: отсутствует счётчик FunnelRows в части {kind}")
         return
     # COUNT and COUNTBLANK partition the same rows. Only an empty count can
@@ -57,6 +59,14 @@ def validate_funnel(row, kind):
         raise FunnelBlock(f"Воронка общая МП: не сходятся FunnelRows, CreatedRows и BlankCreatedRows в части {kind}")
     if kind == "total" and row["QtyWithoutAmountRows"] != 0:
         raise FunnelBlock("Проверьте QtyWithoutAmountRows: нужен нулевой счётчик строк со штуками без суммы")
+    ordered, paired = row["OrderedRows"] or 0, row["PairedRows"] or 0
+    if not (ordered + (filled or 0) - funnel <= paired <= min(ordered, filled or 0)):
+        raise FunnelBlock(f"Не сходятся OrderedRows, PairedRows и CreatedRows в части {kind}")
+    qty, raw_qty = row["OrderedQty"], row["RawOrderedQty"]
+    if bool(ordered) != (qty is not None) or qty != raw_qty:
+        raise FunnelBlock(f"Не сходятся OrderedQty, RawOrderedQty и OrderedRows в части {kind}")
+    if qty and not paired:
+        raise FunnelBlock(f"Заказанные штуки без совместно заполненной суммы в части {kind}")
     if not filled:
         if kind == "total" or created is not None or raw is not None:
             raise FunnelBlock(f"Нет заполненных сумм для Created и RawCreated в части {kind}")
@@ -261,6 +271,8 @@ def funnel_checks(groups, days, *, totals_only=False):
             empty=None if empty is None else bool(empty),
             funnel_rows=total["FunnelRows"], created_rows=total["CreatedRows"],
             blank_created_rows=total["BlankCreatedRows"], qty_without_amount_rows=total["QtyWithoutAmountRows"],
+            ordered_rows=total["OrderedRows"], paired_rows=total["PairedRows"],
+            ordered_present=total["OrderedQty"] is not None, raw_ordered_present=total["RawOrderedQty"] is not None,
             created_present=total["Created"] is not None, raw_created_present=total["RawCreated"] is not None,
             sales_rows_complete=bool(total["FactRows"]) and total["FactRows"] == total["CompleteRows"],
             sales_days=None, funnel_days=None, created_days=None,
@@ -302,6 +314,56 @@ def reconcile(rows, control, fields):
         match(value, control[key], key)
 
 
+def created_by_scheme(groups, days, pair, scope):
+    """Compare recorded sources. A day without an amount is not a zero-order day."""
+    channel, market, schemes = scope
+    if (channel, market) == ("CL", "YD"):
+        schemes = CL_YD_FUNNEL
+    by_day = defaultdict(list)
+    for (day, scheme, _), row in groups["day"].items():
+        if scheme not in schemes and row["OrderedQty"]:
+            raise FunnelBlock(f"CL YD: ненулевое количество заказанных штук на {scheme}. Проверьте привязку воронки.")
+        if row["CreatedRows"]:
+            by_day[scheme, day].append(row)
+
+    def weekly(values):
+        return [sum(week) if None not in week else None for week in (values[:7], values[7:])]
+
+    def unit(amount, qty):
+        if qty is not None and qty > 0:
+            return Fraction(amount) / Fraction(qty)
+
+    def contribution(a, b):
+        if a is not None and b is not None and pair[0]["Created"] > 0:
+            return 100 * (b - a) / pair[0]["Created"]
+
+    result, contributions = {}, []
+    for scheme in schemes:
+        batches = [by_day[scheme, day] for day in days]
+        amounts = [sum(r["Created"] for r in rows) if rows else None for rows in batches]
+        # A quantity on another row cannot fill in a missing quantity on an amount row.
+        quantities = [sum(r["OrderedQty"] for r in rows)
+                      if rows and all(r["PairedRows"] == r["CreatedRows"] for r in rows) else None
+                      for rows in batches]
+        money, qty = weekly(amounts), weekly(quantities)
+        units = [unit(a, q) for a, q in zip(money, qty)]
+        comparisons = list(zip(amounts[:7], amounts[7:]))
+        contributions.append(contribution(*money))
+        result[scheme] = dict(
+            source_counts=list(map(len, batches)),
+            daily_ordered_qty=[float(q) if q is not None else None for q in quantities],
+            ordered_qty=[float(q) if q is not None else None for q in qty],
+            ordered_qty_growth_pct=rounded(growth(*qty)), created_unit_growth_pct=rounded(growth(*units)),
+            created_growth_pct=rounded(growth(*money)), created_contribution_pp=rounded(contributions[-1]),
+            daily_created_growth_pct=[rounded(growth(a, b)) for a, b in comparisons],
+            daily_created_contribution_pp=[rounded(contribution(a, b)) for a, b in comparisons])
+    if None not in contributions:
+        expected = growth(pair[0]["Created"], pair[1]["Created"])
+        if abs(sum(contributions) - expected) > Decimal("0.01"):
+            raise FunnelBlock("Не сходятся вклады схем в изменение созданного оборота площадки")
+    return result
+
+
 def controls(groups, scope, days):
     channel, market, schemes = scope
     roster, totals = groups["scope"], groups["total"]
@@ -337,7 +399,11 @@ def controls(groups, scope, days):
     pair = [totals[days[6]], totals[days[13]]]
     for w, total in enumerate(pair):
         week = days[7*w:7*w+7]
-        reconcile([r for d in week for r in daily[d]], total, ADDITIVE)
+        week_rows = [r for d in week for r in daily[d]]
+        reconcile(week_rows, total, ADDITIVE)
+        # After the per-row null checks, only the additive control uses empty sums.
+        for key, value in aggregate(week_rows, ORDER_FIELDS).items():
+            match(value, total[key] or 0, key)
         reconcile([r for d in week for r in by_day[d]], total, FIELDS["macro"])
     macros = {key: [aggregate(rows, FIELDS["macro"]) if rows else None for rows in weeks]
               for key, weeks in by_code.items()}
@@ -536,13 +602,14 @@ def investigate(request, fetch, *, item_analysis=None):
                 validate_facts(row, kind)
         step = "reconcile"
         pair, macros, info = controls(groups, scope, days)
+        created = created_by_scheme(groups, days, pair, scope)
         step = "coverage"
         macro = profiles(pair, macros, full)
         step = "history"
         seasonality = compare(groups, days, pair, macros, macro["profiles"])
         step = "output"
         result = dict(status="PRELIMINARY", output_mode=mode, scope=info, row_counts=counts,
-                      funnel_checks=funnel_checks(groups, days),
+                      funnel_checks=funnel_checks(groups, days), created_by_scheme=created,
                       version_checked=data.get("data_version") is not None,
                       periods=[[str(days[i]), str(days[i+6])] for i in (0, 7)],
                       checks=dict(days=14, direct_measures=True, ratios=True, macro_totals=True),
@@ -551,6 +618,7 @@ def investigate(request, fetch, *, item_analysis=None):
                               "Один запрос. Не смешивай запуски.",
                               p1.PROFIT_LABEL_NOTE,
                               "Доставка возможна после закрытия недели. Сравни обороты отдельно. Исключи выкупаемость из анализа и плана проверок.",
+                              "created_by_scheme: источники записи, заказанные штуки и созданный оборот. Вклады к недельной базе созданного оборота площадки. null не ноль.",
                               "Валовая прибыль до расходов на РК. Не объясняй её динамику наценкой или оценочной себестоимостью.",
                               "Проверь каждый код по delta_gp_sign и delta_revenue_sign. В macro.gp_bridge потери declines_pp уже включают selected_pp, компенсации — offsets_pp.",
                               "Темп роста валовой прибыли минус темп оборота: gp_minus_revenue_growth_pp — свой разрыв, growth_gap_contribution_pp — вклад в разрыв площадки. Знаки могут отличаться.",
@@ -572,6 +640,7 @@ def investigate(request, fetch, *, item_analysis=None):
             result["checks"]["item_totals"] = True
             result["limits"].extend([
                 "Товары сверены целиком. Вклады в п.п. относятся к площадке. Доли потерь и роста — внутри МАКРО до компенсаций. share относится ко всему отбору selected, на странице из него показано shown_selected.",
+                "daily у товара: qty за четырнадцать дней, темпы и вклад в изменение валовой прибыли площадки за семь пар одинаковых дней недели. Порядок дат — periods.",
                 "unit_gp_bridge: выбранные МАКРО и остальные. В изменение валовой прибыли на единицу mix_pp — вклад сдвига долей в штуках при базовых средних, within_pp — изменения средних при отчётных долях.",
                 "A01 — отрицательная валовая прибыль текущей недели. Проверь возвраты, корректировки и даты. Отсутствие операций не доказывает вывод товара или дефицит.",
             ])

@@ -6,12 +6,12 @@ import { resolve } from "node:path"
 import * as bridge from "../.opencode/plugins/weekly-profit/bridge.js"
 
 const root = resolve(import.meta.dir, "..")
-const [request, table, sparse, items, holiday] = JSON.parse(execFileSync("python3", ["-B", "-E", "-s", "-S", "-X", "utf8", "-c",
+const [request, table, sparse, items, holiday, ordered] = JSON.parse(execFileSync("python3", ["-B", "-E", "-s", "-S", "-X", "utf8", "-c",
   `import json
-from analytics.test_market import REQUEST, fixture, sparse_fixture
+from analytics.test_market import REQUEST, fixture, sparse_fixture, ordered_funnels
 from analytics.test_market_items import item_fixture
 from analytics.test_seasonality import holiday
-print(json.dumps([REQUEST, fixture(), sparse_fixture(), item_fixture(), holiday()]))`,
+print(json.dumps([REQUEST, fixture(), sparse_fixture(), item_fixture(), holiday(), ordered_funnels(item_fixture())]))`,
 ], { cwd: root, encoding: "utf8" }))
 
 function fixture(data = table, tool = bridge.weeklyMarket) {
@@ -47,6 +47,20 @@ test("market item drill verifies the whole pair and releases only item profiles 
     gp: [80, 32], average_price: [60, 55], unit_gp: [20, 4], delta_gp: -48,
   })
   expect(fullRun.calls).toEqual(calls)
+})
+
+test("daily item and source diagnostics are relative and use one SSAS statement", async () => {
+  const { run, calls } = fixture(ordered, bridge.weeklyMarketItems)
+  const result = await run({ market: "OZON", inspect_macros: ["A", "B"] })
+  expect(result.status).toBe("PRELIMINARY")
+  expect(result.created_by_scheme["C&C"]).toMatchObject({
+    ordered_qty: [70, 35], created_contribution_pp: -16, created_unit_growth_pct: 60,
+  })
+  const daily = result.item_profiles.profiles.find(p => p.key === "repeat").daily
+  expect(daily.qty).toEqual([null, null, null, 1, 1, 1, 1, null, null, null, 2, 2, 2, 2])
+  expect(daily.gp_contribution_pp).toEqual([null, null, null, -5.71, -5.71, -5.71, -5.71])
+  expect(JSON.stringify(result)).not.toMatch(/"(revenue|gp|unit_gp|created_revenue|average_price|rows)":|cab-|RawOrderedQty/)
+  expect(calls).toHaveLength(1)
 })
 
 test("unit gross profit bridge uses the entire inspected scope without disclosing amounts", async () => {
@@ -345,6 +359,8 @@ test("unexpected diagnostic fields from a damaged market worker never reach the 
     const { source: _, audit, ...verified } = await run(input)
     const page = verified.item_profiles
     const badPages = [
+      { ...page, profiles: [{ ...page.profiles[0], daily: { ...page.profiles[0].daily, raw: 9654321 } },
+        ...page.profiles.slice(1)] },
       { ...page, unit_gp_bridge: { raw: 9654321 } },
       { ...page, profiles: [{ ...page.profiles[0], unexpected: "PRIVATE_VALUE" }, ...page.profiles.slice(1)] },
       { ...page, shown: 1 }, { ...page, next_offset: 1 }, { ...page, categories: page.categories.slice(1) },
@@ -353,6 +369,9 @@ test("unexpected diagnostic fields from a damaged market worker never reach the 
     const macro = verified.macro
     for (const invalid of [
       ...badPages.map(item_profiles => ({ item_profiles })),
+      { created_by_scheme: { ...verified.created_by_scheme, PRIVATE_VALUE: {} } },
+      { created_by_scheme: { ...verified.created_by_scheme, express: {
+        ...verified.created_by_scheme.express, daily_created_growth_pct: [9654321] } } },
       { seasonality: undefined },
       { seasonality: { ...history, calendar: { ...history.calendar, gp_yoy_pct: [9654321, null] } } },
       { seasonality: { ...history, trend: { ...history.trend, raw: "PRIVATE_VALUE" } } },

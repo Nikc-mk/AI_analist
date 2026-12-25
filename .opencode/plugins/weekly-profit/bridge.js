@@ -25,7 +25,7 @@ const marketItems = {
   files: [...market.files, "analytics/market_items.py"], steps: [...market.steps, "items"],
 }
 const marketKeys = ["status", "output_mode", "scope", "periods", "totals", "macro", "rules", "limits",
-  "row_counts", "version_checked", "checks", "funnel_checks", "seasonality"]
+  "row_counts", "version_checked", "checks", "funnel_checks", "seasonality", "created_by_scheme"]
 const amounts = new Set(["checked_facts", "gp", "cost", "revenue", "delta_gp", "current_gp", "unit_gp",
   "unit_revenue", "delta_unit_gp", "delta_unit_revenue", "declines", "offsets", "covered", "remaining",
   "macro_declines", "macro_offsets", "created_revenue", "average_price", "delta_created_revenue",
@@ -40,6 +40,8 @@ const count = n => Number.isSafeInteger(n) && n >= 0
 const scalar = v => v === null || Number.isFinite(v)
 const series = n => v => Array.isArray(v) && v.length === n && v.every(scalar)
 const pair = series(2)
+const week = series(7)
+const fortnight = series(14)
 const exact = (obj, fields) => obj && Object.keys(obj).length === Object.keys(fields).length &&
   Object.entries(fields).every(([k, valid]) => valid(obj[k]))
 const schemes = values => Array.isArray(values) && values.length <= 4 && new Set(values).size === values.length &&
@@ -50,6 +52,17 @@ function validMarketCounts(counts, drill) {
   if (drill) parts.push("detail", "item")
   return counts && Object.keys(counts).length === parts.length && parts.every(k => count(counts[k])) &&
     Object.values(counts).reduce((a, b) => a + b, 0) <= 10000
+}
+
+function validCreatedSources({ created_by_scheme: sources, scope }) {
+  const expected = scope?.channel === "CL" && scope.market === "YD" ? ["C&C", "express"] : scope?.schemes
+  if (!sources || !schemes(expected) || !expected.length || Object.keys(sources).length !== expected.length) return false
+  return expected.every(s => exact(sources[s], {
+    source_counts: v => fortnight(v) && v.every(count),
+    ordered_qty: pair, daily_ordered_qty: fortnight, ordered_qty_growth_pct: scalar,
+    created_unit_growth_pct: scalar, created_growth_pct: scalar, created_contribution_pp: scalar,
+    daily_created_growth_pct: week, daily_created_contribution_pp: week,
+  }))
 }
 
 function validMarketProfiles({ seasonality, macro, totals }, mode) {
@@ -146,6 +159,10 @@ function validItemPage(page, input, mode) {
     ...metrics, ...shares, key: k => typeof k === "string" && k.length > 0, macro_key: k => codes.includes(k),
     presence: v => labels.includes(v), in_loss_selection: flag, a01: flag,
     active_days: v => pair(v) && v.every(n => count(n) && n <= 7),
+    daily: v => exact(v, {
+      qty: fortnight, revenue_growth_pct: week, gp_growth_pct: week, average_price_growth_pct: week,
+      unit_gp_growth_pct: week, gp_contribution_pp: week,
+    }),
     gp_growth_pct: scalar, revenue_growth_pct: scalar, delta_gp_sign: scalar, delta_revenue_sign: scalar,
     gp_growth_contribution_pp: scalar, revenue_growth_contribution_pp: scalar, growth_gap_contribution_pp: scalar,
   }
@@ -170,8 +187,8 @@ function validScopeChecks(checks) {
 }
 
 function validFunnelChecks(checks, totalsOnly) {
-  const flags = ["created_present", "raw_created_present", "sales_rows_complete"]
-  const counters = ["funnel_rows", "created_rows", "blank_created_rows", "qty_without_amount_rows"]
+  const flags = ["created_present", "raw_created_present", "ordered_present", "raw_ordered_present", "sales_rows_complete"]
+  const counters = ["funnel_rows", "created_rows", "blank_created_rows", "qty_without_amount_rows", "ordered_rows", "paired_rows"]
   const days = ["sales_days", "funnel_days", "created_days"]
   const sources = ["funnel_sources", "amount_sources", "created_sources"]
   const lists = ["funnel_schemes", "amount_schemes", "created_schemes"]
@@ -313,7 +330,7 @@ async function run(spec, root, input, context, source, authorize) {
           if (drill && (checks?.item_totals !== true || !validItemPage(msg.result.item_profiles, input, mode))) break
           const keys = drill ? [...marketKeys, "item_profiles"] : marketKeys
           if (Object.keys(msg.result).some(key => !keys.includes(key)) || checks?.days !== 14 ||
-              !validFunnelChecks(msg.result.funnel_checks, false) ||
+              !validFunnelChecks(msg.result.funnel_checks, false) || !validCreatedSources(msg.result) ||
               checks.direct_measures !== true || checks.ratios !== true || checks.macro_totals !== true ||
               !validMarketProfiles(msg.result, mode)) break
           const result = { ...msg.result, source: sourceName, audit }

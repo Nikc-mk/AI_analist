@@ -5,7 +5,7 @@ import json
 from random import Random
 import unittest
 
-from .test_market import COLUMNS, REQUEST, fixture, independent_funnels, rows, update
+from .test_market import COLUMNS, REQUEST, fixture, independent_funnels, ordered_funnels, rows, update
 
 
 def item_fixture(codes=("A", "B"), end=date(2026, 12, 20)):
@@ -115,6 +115,25 @@ class MarketItems(unittest.TestCase):
         self.assertEqual(result["totals"]["created_revenue_growth_pct"], 20)
         self.assertEqual(result["scope"]["created_cabinets_by_scheme"], {"C&C": [1, 1], "DBS": [1, 1]})
         self.assertNotIn("created_revenue", result["totals"])
+
+    def test_daily_item_profiles_align_dates_and_preserve_missing_operations(self):
+        data = ordered_funnels(item_fixture())
+        data["rows"].reverse()
+        result = self.run_case(data, market="OZON")
+        self.assertEqual(result["status"], "PRELIMINARY", result.get("reason"))
+        self.assertEqual(result["created_by_scheme"]["DBS"]["ordered_qty"], [14, 28])
+        self.assertEqual(len(self.calls), 1)
+        series = {p["key"]: p["daily"] for p in result["item_profiles"]["profiles"]}
+        repeat = series["repeat"]
+        self.assertEqual(repeat["qty"], [None]*3 + [1]*4 + [None]*3 + [2]*4)
+        for name, value in (("revenue_growth_pct", 83.33), ("gp_growth_pct", -60),
+                            ("average_price_growth_pct", -8.33), ("unit_gp_growth_pct", -80),
+                            ("gp_contribution_pp", -5.71)):
+            self.assertEqual(repeat[name], [None]*3 + [value]*4)
+        self.assertEqual(series["out"]["gp_contribution_pp"], [-9.52]*3 + [None]*4)
+        self.assertEqual(series["in"]["gp_contribution_pp"], [3.81]*3 + [None]*4)
+        self.assertEqual(series["out"]["gp_growth_pct"], [None]*7)
+        self.assertEqual(series["in"]["unit_gp_growth_pct"], [None]*7)
 
     def test_unit_gp_bridge_compares_all_inspected_items_with_rest_of_market(self):
         # A: 7 -> 14 units, 20 -> 4 per unit. Other: 7 -> 7 units, 10 -> 25 per unit.
@@ -238,6 +257,8 @@ class MarketItems(unittest.TestCase):
         loss, gain = [next(p for p in page["profiles"] if p["key"] == k) for k in ("item-001", "item-000")]
         self.assertEqual(gain["presence"], "both")
         self.assertEqual(gain["qty"], [0, 0])
+        self.assertEqual(gain["daily"]["qty"], ([None]*6 + [0])*2)
+        self.assertEqual(gain["daily"]["unit_gp_growth_pct"], [None]*7)
         self.assertTrue(gain["a01"])
         self.assertEqual(gain["delta_gp_sign"], 1)
         self.assertIsNone(gain["gp_growth_pct"])

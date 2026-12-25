@@ -8,8 +8,9 @@ from .weekly_dax import DAY, DIMS, ITEM, MACRO, MEASURES, SOURCE_COLUMNS, period
 LIMIT = 10000
 SALES = ("Revenue", "GP", "Qty", "Cost")
 MACRO_FIELDS = ("Revenue", "GP", "FactRows", "RawRevenue", "RawGP")
+ORDER_FIELDS = ("OrderedQty", "RawOrderedQty", "OrderedRows", "PairedRows")
 DAY_FIELDS = (*SALES, "Created", "FactRows", "CompleteRows", "FunnelRows", "CreatedRows",
-              "RawCreated", "BlankCreatedRows")
+              "RawCreated", "BlankCreatedRows", *ORDER_FIELDS)
 TOTAL_FIELDS = (*DAY_FIELDS, *("Raw" + k for k in SALES), "Markup", "Price",
                 "FunnelEmpty", "QtyWithoutAmountRows")
 HISTORY_FIELDS = (*MACRO_FIELDS, "CompleteRows")
@@ -106,6 +107,10 @@ def query(scope, days, codes=()):
     measures.update({f"Raw{k}": f"CALCULATE(SUM('Продажи'[{col}]), {counted})"
                      for k, col in SOURCE_COLUMNS.items()})
     measures.update(Created="[Оборот созданный API, руб]", RawCreated="SUM('Воронка общая МП'[order_amount])",
+                    OrderedQty="[Оборот созданный API, шт]", RawOrderedQty="SUM('Воронка общая МП'[order_qty])",
+                    OrderedRows="COUNT('Воронка общая МП'[order_qty])",
+                    PairedRows="CALCULATE(COUNT('Воронка общая МП'[order_qty]), "
+                               "KEEPFILTERS(NOT(ISBLANK('Воронка общая МП'[order_amount]))))",
                     Markup="[Наценка API, %]", Price="[Средняя цена]",
                     FactRows=f"CALCULATE(COUNTROWS('Продажи'), {counted})",
                     CompleteRows=complete(SALES),
