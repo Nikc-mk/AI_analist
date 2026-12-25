@@ -22,4 +22,5 @@ profit — ВП, маржа, МАКРО · sales — продажи, оборо�
 | [ECOM-01](cards/ECOM-01.md) | * | ЕКОМ | * | * | normal | confirmed |
 | [FBO-01](cards/FBO-01.md) | inventory | * | * | FBO | normal | detected |
 | [FUN-01](cards/FUN-01.md) | buyout, funnel, advertising | * | * | * | normal | detected |
+| [FUN-02](cards/FUN-02.md) | buyout, funnel, advertising | * | * | * | normal | detected |
 | [SKU-01](cards/SKU-01.md) | sku | * | * | * | normal | detected |

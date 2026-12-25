@@ -11,8 +11,9 @@ from unittest.mock import patch
 REQUEST = dict(channel="CL", market="YD", end_date="2026-12-20")
 COLUMNS = ("Kind", "Канал", "Маркетплейс", "Схема работы", "Кабинет", "DayKey", "МАКРО код",
            "Revenue", "GP", "Qty", "Cost", "Created", "FactRows", "CompleteRows", "FunnelRows",
-           "CreatedRows", "RawRevenue", "RawGP", "RawQty", "RawCost", "RawCreated",
-           "Buyout", "Markup", "Price", "FunnelEmpty", "SchemeBlank", "CabinetBlank")
+           "CreatedRows", "RawCreated", "BlankCreatedRows", "RawRevenue", "RawGP", "RawQty", "RawCost",
+           "Buyout", "Markup", "Price", "FunnelEmpty", "QtyWithoutAmountRows",
+           "SchemeBlank", "CabinetBlank")
 
 
 def fixture(end_date=date(2026, 12, 20)):
@@ -35,10 +36,10 @@ def fixture(end_date=date(2026, 12, 20)):
         add("total", end, Revenue=7*rev, GP=7*gp, Qty=7*qty, Cost=7*cost, Created=7*orders,
             RawRevenue=7*rev, RawGP=7*gp, RawQty=7*qty, RawCost=7*cost, RawCreated=7*orders,
             Buyout=rev/orders, Markup=gp/cost, Price=rev/qty,
-            FactRows=21, CompleteRows=21, FunnelRows=7, CreatedRows=7, FunnelEmpty=0)
+            FactRows=21, CompleteRows=21, FunnelRows=7, CreatedRows=7, FunnelEmpty=0, QtyWithoutAmountRows=0)
         for i in range(7):
             d = end - timedelta(days=i)
-            add("day", d, Revenue=rev-20, GP=gp-5, Qty=qty-1, Cost=cost-10, Created=orders,
+            add("day", d, Revenue=rev-20, GP=gp-5, Qty=qty-1, Cost=cost-10, Created=orders, RawCreated=orders,
                 FactRows=2, CompleteRows=2, FunnelRows=1, CreatedRows=1,
                 **{"Схема работы": "C&C", "Кабинет": "cab-a"})
             scheme, cabinet = roster[(i+1) % 3 + 1]
@@ -58,6 +59,25 @@ def rows(data, kind, **filters):
 def update(row, **values):
     for k, v in values.items():
         row[COLUMNS.index(k)] = v
+
+
+def sparse_fixture():
+    """Two funnel sources. Only cab-a has amounts, including on days with other events."""
+    data = fixture()
+    for w, total in enumerate(rows(data, "total")):
+        update(total, FunnelRows=70+14*w, CreatedRows=14+7*w, BlankCreatedRows=56+7*w)
+        for day in rows(data, "day", Кабинет="cab-a")[7*w:7*w+7]:
+            update(day, FunnelRows=6+2*w, CreatedRows=2+w, BlankCreatedRows=4+w)
+            other = rows(data, "day", Кабинет="cab-b", DayKey=day[5])
+            if not other:
+                extra = day.copy()
+                update(extra, **{"Схема работы": "DBS"}, Кабинет="cab-b", Created=None, RawCreated=None,
+                       CreatedRows=None, FactRows=None, CompleteRows=None, Revenue=None, GP=None, Cost=None, Qty=None)
+                data["rows"].append(extra)
+                data["row_count"] += 1
+                other = [extra]
+            update(other[0], FunnelRows=4, BlankCreatedRows=4)
+    return data
 
 
 class Market(unittest.TestCase):
@@ -192,6 +212,12 @@ class Market(unittest.TestCase):
                 result = self.run_case(data, channel=c, market=m)
                 self.assertEqual(result["status"], "PRELIMINARY", result)
                 self.assertEqual(result["scope"]["schemes"], list(choices))
+                missing = set(result["scope"]["unavailable_funnel_fields"])
+                self.assertEqual("shows" in missing, m == "WB")
+                self.assertEqual("page_rating" in missing, m == "YD")
+                self.assertEqual("wish_lists" in missing, m != "WB")
+                self.assertEqual("feedback_qty" in missing, m != "WB")
+                self.assertIn("FUN-02", result["rules"])
                 self.assertEqual("CL-YD-001" in result["rules"], (c, m) == ("CL", "YD"))
                 self.assertTrue({"WEEK-01", "GP-01", "FUN-01", "SALES-01"} <= result["rules"].keys())
                 self.assertNotIn("ADS-02", result["rules"])
@@ -335,7 +361,8 @@ class Market(unittest.TestCase):
         self.assertIsNone(result["funnel_checks"]["base"]["funnel_rows"])
         self.assertEqual(result["funnel_checks"]["current"]["funnel_rows"], 7)
         for w in result["funnel_checks"].values():
-            for name in ("sales_days", "funnel_days", "created_days", "funnel_sources"):
+            for name in ("sales_days", "funnel_days", "created_days", "funnel_sources", "amount_sources",
+                         "created_sources", "funnel_schemes", "amount_schemes", "created_schemes"):
                 self.assertIsNone(w[name])
         self.assertNotRegex(json.dumps(result), r'cab-a|9654321|private|"(totals|macro_profiles|rules)":')
         data["rows"].reverse()
@@ -396,7 +423,7 @@ class Market(unittest.TestCase):
         update(data["rows"][0], FunnelEmpty=1, FunnelRows=None, CreatedRows=None,
                Created=None, RawCreated=None, Buyout=None)
         for r in rows(data, "day", Кабинет="cab-a")[:7]:
-            update(r, FunnelRows=None, CreatedRows=None, Created=None)
+            update(r, FunnelRows=None, CreatedRows=None, Created=None, RawCreated=None)
         result = self.run_case(data)
         self.assertEqual(result["status"], "BLOCKED")
         self.assertEqual(result["step"], "market")
@@ -404,9 +431,14 @@ class Market(unittest.TestCase):
         self.assertEqual(result["row_counts"], dict(scope=4, total=2, day=28, macro=42))
         checks = result["funnel_checks"]
         self.assertEqual(checks["base"], dict(empty=True, funnel_rows=None, created_rows=None,
+                         blank_created_rows=None, qty_without_amount_rows=0,
+                         amount_sources=0, created_sources=0, funnel_schemes=[], amount_schemes=[], created_schemes=[],
                          created_present=False, raw_created_present=False, buyout_present=False,
                          sales_rows_complete=True, sales_days=7, funnel_days=0, created_days=0, funnel_sources=0))
         self.assertEqual(checks["current"], dict(empty=False, funnel_rows=7, created_rows=7,
+                         blank_created_rows=None, qty_without_amount_rows=0,
+                         amount_sources=1, created_sources=1, funnel_schemes=["C&C"], amount_schemes=["C&C"],
+                         created_schemes=["C&C"],
                          created_present=True, raw_created_present=True, buyout_present=True,
                          sales_rows_complete=True, sales_days=7, funnel_days=7, created_days=7, funnel_sources=1))
         self.assertEqual(len(self.calls), 1)
@@ -442,8 +474,8 @@ class Market(unittest.TestCase):
 
     def test_funnel_diagnostics_distinguish_zero_partial_and_missing_days(self):
         data = fixture()
-        update(rows(data, "day", Кабинет="cab-a")[0], Created=None, FunnelRows=None, CreatedRows=None)
-        update(rows(data, "day", Кабинет="cab-a")[1], Created=0)
+        update(rows(data, "day", Кабинет="cab-a")[0], Created=None, RawCreated=None, FunnelRows=None, CreatedRows=None)
+        update(rows(data, "day", Кабинет="cab-a")[1], Created=0, RawCreated=0)
         update(rows(data, "total")[0], CreatedRows=6)
         result = self.run_case(data)
         self.assertEqual(result["status"], "BLOCKED")
@@ -468,11 +500,83 @@ class Market(unittest.TestCase):
         self.assertFalse(first["funnel_checks"]["base"]["sales_rows_complete"])
         self.assertIsNone(first["funnel_checks"]["current"]["funnel_rows"])
 
+    def test_sparse_funnel_counts_and_monetary_totals_reconcile_independently(self):
+        baseline = self.run_case()
+        data = sparse_fixture()
+        data["rows"].reverse()
+        result = self.run_case(data)
+        self.assertEqual(result["status"], "PRELIMINARY", result)
+        self.assertEqual(result["totals"], baseline["totals"])
+        self.assertEqual(result["macro"], baseline["macro"])
+        self.assertEqual(result["scope"]["funnel_cabinets_by_scheme"]["DBS"], [1,1])
+        self.assertEqual(result["scope"]["created_cabinets_by_scheme"]["DBS"], [0,0])
+        self.assertEqual(result["scope"]["created_cabinets_by_scheme"]["C&C"], [1,1])
+        self.assertEqual(len(self.calls), 1)
+        query = self.calls[0][1]
+        self.assertEqual(query.count("COUNTBLANK('Воронка общая МП'[order_amount])"), 3)
+        self.assertEqual(query.count("SUM('Воронка общая МП'[order_amount])"), 3)
+        self.assertEqual(query.count("KEEPFILTERS('Воронка общая МП'[order_qty] <> 0)"), 2)
+        self.assertEqual(query.count("KEEPFILTERS(ISBLANK('Воронка общая МП'[order_amount]))"), 2)
+        for w, label in enumerate(("base", "current")):
+            checks = result["funnel_checks"][label]
+            self.assertEqual((checks["funnel_sources"], checks["amount_sources"], checks["created_sources"]), (2,1,1))
+            self.assertEqual(checks["funnel_schemes"], ["C&C", "DBS"])
+            self.assertEqual(checks["amount_schemes"], ["C&C"])
+            self.assertEqual(checks["created_schemes"], ["C&C"])
+            self.assertEqual(checks["blank_created_rows"], 56+7*w)
+        self.assertTrue(any("order_amount" in note for note in result["limits"]))
+
+    def test_quantity_without_amount_is_not_hidden_by_other_orders(self):
+        for value in (1, None):
+            data = sparse_fixture()
+            update(rows(data, "total")[1], QtyWithoutAmountRows=value)
+            result = self.run_case(data)
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertIn("QtyWithoutAmountRows", result["reason"])
+            self.assertEqual(result["funnel_checks"]["current"]["qty_without_amount_rows"], value)
+            self.assertNotIn("totals", result)
+
+    def test_daily_created_controls_cannot_compensate_or_accumulate_errors(self):
+        for values in ((124, 126), (125.01, 125.01)):
+            data = sparse_fixture()
+            for day, raw in zip(rows(data, "day", Кабинет="cab-a"), values):
+                update(day, RawCreated=raw)
+            self.assert_blocked(data)
+
+    def test_sparse_funnel_rejects_mismatches_and_missing_days(self):
+        for kind, change in (("day", dict(BlankCreatedRows=None)), ("day", dict(CreatedRows=7)),
+                             ("day", dict(Created=None)), ("day", dict(RawCreated=9654321)),
+                             ("total", dict(CreatedRows=15, BlankCreatedRows=55)),
+                             ("total", dict(CreatedRows=None, BlankCreatedRows=70)),
+                             ("total", dict(BlankCreatedRows=57, FunnelRows=71))):
+            with self.subTest(kind=kind, change=change):
+                data = sparse_fixture()
+                update(rows(data, kind)[0], **change)
+                result = self.run_case(data)
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertIn("funnel_checks", result)
+                self.assertNotIn("9654321", json.dumps(result))
+        data = sparse_fixture()
+        update(rows(data, "day", Кабинет="cab-b")[0], Created=0, RawCreated=0)
+        self.assert_blocked(data)
+        data = sparse_fixture()
+        update(rows(data, "day", Кабинет="cab-a")[0], Created=None, RawCreated=None, CreatedRows=None, BlankCreatedRows=6)
+        update(rows(data, "total")[0], CreatedRows=12, BlankCreatedRows=58, Created=750, RawCreated=750, Buyout=700/750)
+        result = self.run_case(data)
+        self.assertEqual(result["status"], "BLOCKED")
+        base = result["funnel_checks"]["base"]
+        self.assertEqual((base["funnel_days"], base["created_days"]), (7,6))
+
     def test_funnel_rows_in_another_cabinet_need_not_contain_nonzero_turnover(self):
         data = fixture()
-        update(rows(data, "day", Кабинет="cab-c")[0], Created=0, FunnelRows=1, CreatedRows=1)
+        update(rows(data, "day", Кабинет="cab-c")[0], Created=0, RawCreated=0, FunnelRows=1, CreatedRows=1)
         update(rows(data, "total")[0], FunnelRows=8, CreatedRows=8)
-        self.assertEqual(self.run_case(data)["status"], "PRELIMINARY")
+        result = self.run_case(data)
+        self.assertEqual(result["status"], "PRELIMINARY")
+        base = result["funnel_checks"]["base"]
+        self.assertEqual((base["amount_sources"], base["created_sources"]), (2, 1))
+        self.assertEqual(base["amount_schemes"], ["C&C", "FBS"])
+        self.assertEqual(base["created_schemes"], ["C&C"])
         update(rows(data, "total")[1], FunnelRows=None)
         self.assertEqual(self.run_case(data)["funnel_checks"]["base"]["funnel_sources"], 2)
 
@@ -517,11 +621,11 @@ class Market(unittest.TestCase):
     def test_zero_denominator_negative_quantity_and_buyout_over_one_hundred(self):
         data = fixture()
         for r in rows(data, "day", Кабинет="cab-a")[:7]:
-            update(r, Created=0, Cost=-10, Qty=-2)
+            update(r, Created=0, RawCreated=0, Cost=-10, Qty=-2)
         update(rows(data, "total")[0], Created=0, RawCreated=0, Buyout=None, Cost=0, RawCost=0,
                Markup=None, Qty=-7, RawQty=-7, Price=-100)
         for r in rows(data, "day", Кабинет="cab-a")[7:]:
-            update(r, Created=120)
+            update(r, Created=120, RawCreated=120)
         update(rows(data, "total")[1], Created=840, RawCreated=840, Buyout=1.25)
         t = self.run_case(data, output_mode="full")["totals"]
         self.assertEqual(t["buyout_pct"], [None, 125])
@@ -538,7 +642,7 @@ class Market(unittest.TestCase):
         # On this day cab-a has orders only, cab-b has sales, and cab-c keeps its own sales.
         row = rows(data, "day", Кабинет="cab-a")[0]
         other = row.copy()
-        update(other, **{"Схема работы":"DBS", "Кабинет":"cab-b"}, Created=None, FunnelRows=None, CreatedRows=None)
+        update(other, **{"Схема работы":"DBS", "Кабинет":"cab-b"}, Created=None, RawCreated=None, FunnelRows=None, CreatedRows=None)
         update(row, FactRows=None, CompleteRows=None, Revenue=None, Qty=None, GP=None, Cost=None)
         data["rows"].append(other)
         data["row_count"] += 1
@@ -576,7 +680,7 @@ class Market(unittest.TestCase):
             other = r.copy()
             secondary = rows(data, "day", DayKey=r[5])[1]
             other[3:5] = ["DBS","cab-b"] if secondary[3] != "DBS" else ["FBS","cab-c"]
-            update(other, Created=None, FunnelRows=None, CreatedRows=None)
+            update(other, Created=None, RawCreated=None, FunnelRows=None, CreatedRows=None)
             update(r, FactRows=None, CompleteRows=None, Revenue=None, GP=None, Cost=None, Qty=None)
             data["rows"].append(other)
             data["row_count"] += 1
@@ -584,10 +688,13 @@ class Market(unittest.TestCase):
 
     def test_central_created_turnover_cannot_be_split_across_cl_yd_cabinets(self):
         data = fixture()
-        update(rows(data, "day", Кабинет="cab-a")[0], Created=105)
-        update(rows(data, "day", Кабинет="cab-c")[0], Created=20, FunnelRows=1, CreatedRows=1)
+        update(rows(data, "day", Кабинет="cab-a")[0], Created=105, RawCreated=105)
+        update(rows(data, "day", Кабинет="cab-c")[0], Created=20, RawCreated=20, FunnelRows=1, CreatedRows=1)
         update(rows(data, "total")[0], FunnelRows=8, CreatedRows=8)
         self.assert_blocked(data)
+        base = self.run_case(data)["funnel_checks"]["base"]
+        self.assertEqual(base["created_schemes"], ["C&C","FBS"])
+        self.assertEqual(base["created_sources"], 2)
 
     def test_cl_other_markets_check_one_created_scheme_not_one_cabinet(self):
         for market in ("OZON", "WB"):
@@ -596,8 +703,8 @@ class Market(unittest.TestCase):
                 r[2] = market
                 if r[4] in ("cab-c", "cab-d"):
                     r[3] = "C&C"
-            update(rows(data, "day", Кабинет="cab-a")[0], Created=105)
-            update(rows(data, "day", Кабинет="cab-c")[0], Created=20, FunnelRows=1, CreatedRows=1)
+            update(rows(data, "day", Кабинет="cab-a")[0], Created=105, RawCreated=105)
+            update(rows(data, "day", Кабинет="cab-c")[0], Created=20, RawCreated=20, FunnelRows=1, CreatedRows=1)
             update(rows(data, "total")[0], FunnelRows=8, CreatedRows=8)
             result = self.run_case(data, market=market)
             self.assertEqual(result["status"], "PRELIMINARY", result)

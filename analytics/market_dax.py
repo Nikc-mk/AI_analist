@@ -6,8 +6,10 @@ from .weekly_dax import DAY, DIMS, MACRO, MEASURES, SOURCE_COLUMNS, period_days
 LIMIT = 10000
 SALES = ("Revenue", "GP", "Qty", "Cost")
 MACRO_FIELDS = ("Revenue", "GP", "FactRows", "RawRevenue", "RawGP")
-DAY_FIELDS = (*SALES, "Created", "FactRows", "CompleteRows", "FunnelRows", "CreatedRows")
-TOTAL_FIELDS = (*DAY_FIELDS, *("Raw" + k for k in SALES), "RawCreated", "Buyout", "Markup", "Price", "FunnelEmpty")
+DAY_FIELDS = (*SALES, "Created", "FactRows", "CompleteRows", "FunnelRows", "CreatedRows",
+              "RawCreated", "BlankCreatedRows")
+TOTAL_FIELDS = (*DAY_FIELDS, *("Raw" + k for k in SALES), "Buyout", "Markup", "Price",
+                "FunnelEmpty", "QtyWithoutAmountRows")
 FIELDS = {"scope": (), "total": TOTAL_FIELDS, "day": DAY_FIELDS, "macro": MACRO_FIELDS}
 DAY_KEY = "DayKey"
 KEY_FLAGS = ("SchemeBlank", "CabinetBlank")
@@ -59,8 +61,13 @@ def query(scope, days):
                     FactRows=f"CALCULATE(COUNTROWS('Продажи'), {counted})",
                     CompleteRows=f"CALCULATE(COUNTROWS('Продажи'), {counted}, {populated})",
                     FunnelRows="COUNTROWS('Воронка общая МП')", CreatedRows="COUNT('Воронка общая МП'[order_amount])",
+                    BlankCreatedRows="COUNTBLANK('Воронка общая МП'[order_amount])",
                     # Totals only: a non-blank flag inside SUMMARIZECOLUMNS would create empty groups.
-                    FunnelEmpty="IF(ISEMPTY('Воронка общая МП'), 1, 0)")
+                    FunnelEmpty="IF(ISEMPTY('Воронка общая МП'), 1, 0)",
+                    # Count exceptions before summing: another item's amount cannot mask a gap.
+                    QtyWithoutAmountRows="0 + CALCULATE(COUNTROWS('Воронка общая МП'), "
+                                         "KEEPFILTERS('Воронка общая МП'[order_qty] <> 0), "
+                                         "KEEPFILTERS(ISBLANK('Воронка общая МП'[order_amount])))")
 
     def call(name, *args):
         return name + "(\n    " + ",\n    ".join(args) + "\n)"

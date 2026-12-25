@@ -21,7 +21,7 @@ const market = {
   stages: ["market"], steps: ["reconcile", "coverage"], defaultMode: "percent_only",
 }
 const marketKeys = ["status", "output_mode", "scope", "periods", "totals", "macro", "rules", "limits",
-  "row_counts", "version_checked", "checks"]
+  "row_counts", "version_checked", "checks", "funnel_checks"]
 const amounts = new Set(["checked_facts", "gp", "cost", "revenue", "delta_gp", "current_gp", "unit_gp",
   "unit_revenue", "delta_unit_gp", "delta_unit_revenue", "declines", "offsets", "covered", "remaining",
   "macro_declines", "macro_offsets", "created_revenue", "average_price", "delta_created_revenue",
@@ -33,6 +33,8 @@ function hasAmounts(value) {
 }
 
 const count = n => Number.isSafeInteger(n) && n >= 0
+const schemes = values => Array.isArray(values) && values.length <= 4 && new Set(values).size === values.length &&
+  values.every(s => ["C&C", "DBS", "express", "FBS", "FBO", "FBP"].includes(s))
 
 function validMarketCounts(counts) {
   const parts = ["scope", "total", "day", "macro"]
@@ -48,21 +50,23 @@ function validScopeChecks(checks) {
     Object.values(obj).reduce((a, b) => a + b, 0) <= rows
   return checks && Object.keys(checks).length === 2 && [checks.scope, checks.day].every(part =>
     part && Object.keys(part).length === 5 && count(part.rows_scanned) && part.rows_scanned <= 10000 &&
-    count(part.cabinets) && part.cabinets <= part.rows_scanned && Array.isArray(part.schemes) &&
-    part.schemes.length <= 4 && part.schemes.every(s => ["C&C", "DBS", "express", "FBS", "FBO", "FBP"].includes(s)) &&
+    count(part.cabinets) && part.cabinets <= part.rows_scanned && schemes(part.schemes) &&
     errors(part.scheme_errors, part.rows_scanned) && errors(part.cabinet_errors, part.rows_scanned))
 }
 
 function validFunnelChecks(checks, totalsOnly) {
   const flags = ["created_present", "raw_created_present", "buyout_present", "sales_rows_complete"]
-  const counters = ["funnel_rows", "created_rows"]
+  const counters = ["funnel_rows", "created_rows", "blank_created_rows", "qty_without_amount_rows"]
   const days = ["sales_days", "funnel_days", "created_days"]
-  const size = flags.length + counters.length + days.length + 2
+  const sources = ["funnel_sources", "amount_sources", "created_sources"]
+  const lists = ["funnel_schemes", "amount_schemes", "created_schemes"]
+  const size = flags.length + counters.length + days.length + sources.length + lists.length + 1
   return checks && Object.keys(checks).length === 2 && [checks.base, checks.current].every(w =>
     w && Object.keys(w).length === size && (w.empty === null || typeof w.empty === "boolean") &&
     flags.every(k => typeof w[k] === "boolean") && counters.every(k => w[k] === null || count(w[k])) &&
-    (totalsOnly ? [...days, "funnel_sources"].every(k => w[k] === null)
-      : days.every(k => count(w[k]) && w[k] <= 7) && count(w.funnel_sources) && w.funnel_sources <= 10000))
+    (totalsOnly ? [...days, ...sources, ...lists].every(k => w[k] === null)
+      : days.every(k => count(w[k]) && w[k] <= 7) && sources.every(k => count(w[k]) && w[k] <= 10000) &&
+        lists.every(k => schemes(w[k]))))
 }
 
 async function cardPaths(root, files) {
@@ -186,6 +190,7 @@ async function run(spec, root, input, context, source, authorize) {
         if (spec === market) {
           const { macro, checks } = msg.result
           if (Object.keys(msg.result).some(key => !marketKeys.includes(key)) || checks?.days !== 14 ||
+              !validFunnelChecks(msg.result.funnel_checks, false) ||
               checks.direct_measures !== true || checks.ratios !== true || checks.macro_totals !== true ||
               !Array.isArray(macro?.profiles) || !macro.count || macro.count !== macro.profiles.length) break
           const fields = macro.profile_fields

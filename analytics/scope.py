@@ -23,6 +23,13 @@ MATRIX = {
 }
 COMBINATIONS = tuple((ch,mp,s) for (ch,mp),schemes in MATRIX.items() for s in schemes)
 
+# FUN-02. Constant 0 or NULL in the general funnel SQL, not measured values.
+UNAVAILABLE_FUNNEL = {
+    "WB": ("shows",),
+    "OZON": ("feedback_rating", "product_rating", "feedback_qty", "wish_lists"),
+    "YD": ("page_rating", "feedback_rating", "product_rating", "feedback_qty", "wish_lists"),
+}
+
 
 def valid_name(value):
     return (isinstance(value, str) and 0 < len(value) <= 150 and value == value.strip()

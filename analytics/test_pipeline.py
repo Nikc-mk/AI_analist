@@ -185,6 +185,27 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError,"Схема работы"):
             server.table(data,START,END,filters|{"scheme":"FBP"},True)
 
+    def test_wb_impressions_are_unavailable_even_with_legacy_signal_columns(self):
+        data = fixture()
+        f = SCOPE | dict(channel="ЕКОМ", scheme="FBP")
+        query = server.dax(START,END,f,False,True,True,plan_scope=True)
+        self.assertNotIn("[Воронка показы]",query)
+        self.assertIn("[Переходы в карточку]",query)
+        for market in ("YD","OZON"):
+            self.assertIn("[Воронка показы]",server.dax(START,END,f|dict(market=market),False,True,True))
+        sales = [[r[0],"ЕКОМ",*r[2:8],"FBP"] for r in data["rows"]]
+        controls = server.daily_rows(data|dict(columns=FACT_COLUMNS,rows=sales),START,END,f)
+        columns = FACT_COLUMNS+OFFER_KEYS+["clicks","carts","orders","ads"]
+        detail = [r+["T1","Cab",0,5,3,2,1] for r in sales]
+        for extra in ([],["shows"]):
+            values = [r+([0] if extra else []) for r in detail]
+            offers = server.matched_offers(data|dict(columns=columns+extra,rows=values),f,controls)
+            self.assertNotIn("shows",offers[0])
+            self.assertEqual(offers[0]["clicks"],[35,35])
+            self.assertIn("shows",server.p1.financial("ЕКОМ",[210,210],offers)["unavailable"])
+        with self.assertRaises(ValueError):
+            server.matched_offers(data|dict(columns=columns[:-1],rows=[r[:-1] for r in detail]),f,controls)
+
     def test_inventory_requires_an_explicit_ecom_fbo_slice(self):
         for channel, scheme in (("CL","DBS"),("CL","FBS"),("ЕКОМ","DBS"),("ЕКОМ","FBP"),
                                 ("ЕКОМ","FBS"),("ЕКОМ",""),("ЕКОМ","FBO")):

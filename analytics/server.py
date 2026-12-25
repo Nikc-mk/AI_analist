@@ -15,10 +15,12 @@ from mcp.server.fastmcp import FastMCP
 
 if __package__:
     from . import p1
-    from .scope import RETAIL_FILTER, Channel, Market, Scheme, allowed_schemes, blank_cabinet, check_version, retail_cabinet
+    from .scope import (RETAIL_FILTER, UNAVAILABLE_FUNNEL, Channel, Market, Scheme, allowed_schemes,
+                        blank_cabinet, check_version, retail_cabinet)
 else:
     import p1
-    from scope import RETAIL_FILTER, Channel, Market, Scheme, allowed_schemes, blank_cabinet, check_version, retail_cabinet
+    from scope import (RETAIL_FILTER, UNAVAILABLE_FUNNEL, Channel, Market, Scheme, allowed_schemes,
+                       blank_cabinet, check_version, retail_cabinet)
 
 HERE = Path(__file__).resolve().parent
 FIELDS = {"rev":"Оборот факт API, руб", "cost":"Себестоимость факт API, руб",
@@ -62,10 +64,12 @@ INVENTORY = {"stock":"ТМЗ свободный на конец периода, 
 
 
 def detail_signals(filters):
+    unavailable = UNAVAILABLE_FUNNEL[filters["market"]]
+    fields = {k:v for k,v in SIGNALS.items() if k not in unavailable}
     # TMZ-01: a mixed sales slice must not acquire zero-stock days for other schemes.
     if filters["channel"]=="ЕКОМ" and filters.get("scheme")=="FBO":
-        return SIGNALS | INVENTORY
-    return SIGNALS
+        fields.update(INVENTORY)
+    return fields
 
 
 def dax(start, end, filters, plan, split=False, signals=False, *, plan_scope=False):
@@ -312,14 +316,16 @@ def matched_offers(payload, filters, controls):
     fixed = {"Дата",*dim.values(),*FIELDS,"CabinetBlank"}
     extra = set(names)-fixed
     signals = set(detail_signals(filters))
+    # Older adapters may still return the WB placeholder in a full signal set.
+    legacy = signals | SIGNALS.keys()
     if (payload.get("truncated") is not False or len(payload["rows"]) != payload.get("row_count")
             or len(set(names)) != len(names) or not fixed.issubset(names)
-            or extra not in (set(),signals,signals|{"refunds"})):
+            or extra not in (set(),signals,signals|{"refunds"},legacy,legacy|{"refunds"})):
         raise ValueError("Неполная или неожиданная детализация")
     # Even if the adapter returned centralized signals, do not attribute them
     # to the reporting cabinet or replace other cabinets' missing values by 0.
-    central = extra.intersection(SIGNALS) if filters["channel"]=="CL" else set()
-    extra -= central
+    ignored = extra.intersection(SIGNALS if filters["channel"]=="CL" else legacy-signals)
+    extra -= ignored
     days = {d:i for i,d in enumerate(sorted(set(controls["day"])))}
     checks = {(r["day"],r["scheme"]):{k:Decimal(str(r[k])) for k in FIELDS} for r in controls.to_dicts()}
     offers = {}
@@ -345,8 +351,8 @@ def matched_offers(payload, filters, controls):
         if not item or (day,scheme,item,cab) in seen:
             raise ValueError("Дубликат или пропуск в детализации")
         seen.add((day,scheme,item,cab))
-        if any(type(r[k]) not in (int,float) or not math.isfinite(r[k]) for k in (*FIELDS,*extra,*central)
-               if k not in central or r[k] is not None):
+        if any(type(r[k]) not in (int,float) or not math.isfinite(r[k]) for k in (*FIELDS,*extra,*ignored)
+               if k not in ignored or r[k] is not None):
             raise ValueError("BLANK в детализации")
         entry = offers.setdefault((scheme,item,cab),dict(key=f"{scheme} / {item} / {cab}",sku=item,cab=cab,
             channel=filters["channel"],market=filters["market"],scheme=scheme,**{k:[Decimal(0),Decimal(0)] for k in FIELDS}))
@@ -441,6 +447,8 @@ class Analytics(FastMCP):
         result["limits"] = ["Недоступные признаки: "+", ".join(result["unavailable"])]
         if filters["channel"]=="CL":
             result["limits"].append("Только схемы план-факта. Воронку и рекламу нельзя приписывать кабинету CL.")
+        if "shows" in UNAVAILABLE_FUNNEL[filters["market"]]:
+            result["limits"].append("FUN-02: у WB нет общих показов. CTR и конверсии от показов не рассчитывать.")
         if None in versions:
             result["limits"].append("SALES-01: общая версия данных не подтверждена. История продаж API пересчитывается.")
         if "stock" not in detail_signals(filters):

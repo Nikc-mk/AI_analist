@@ -8,15 +8,16 @@ import sys
 import knowledge
 from . import p1
 from .market_dax import COLUMNS, DAY_KEY, FIELDS, KEY_FLAGS, LIMIT, SALES, TOTAL_FIELDS, parameters, query
-from .scope import DataVersionError, blank_cabinet, check_version, is_b2b, valid_name
+from .scope import UNAVAILABLE_FUNNEL, DataVersionError, blank_cabinet, check_version, is_b2b, valid_name
 from .weekly import (Block, Discrepancy, check, exchange,
                      macro_code, numeric_cell, rounded, send, table_rows)
 from .weekly_dax import DIMS, MACRO, MONEY_TOLERANCE
 from .weekly_output import MAX_BYTES
 
 
-COUNTS = ("FactRows", "CompleteRows", "FunnelRows", "CreatedRows")
-ADDITIVE = (*SALES, "Created", "FactRows", "FunnelRows")
+COUNTS = ("FactRows", "CompleteRows", "FunnelRows", "CreatedRows", "BlankCreatedRows", "QtyWithoutAmountRows")
+FUNNEL = ("Created", "RawCreated", "FunnelRows", "CreatedRows")
+ADDITIVE = (*SALES, "FactRows", *FUNNEL)
 BRIDGE = ("Revenue", "GP", "FactRows")
 RATIOS = {"Buyout": ("Revenue", "Created"), "Markup": ("GP", "Cost"), "Price": ("Revenue", "Qty")}
 
@@ -29,6 +30,8 @@ def match(actual, expected, key, tolerance=MONEY_TOLERANCE):
     if key in (*COUNTS, "Qty"):
         tolerance = 0
     if abs(actual - expected) > tolerance:
+        if key in (*FUNNEL, "Buyout"):
+            raise FunnelBlock(f"Невязка {key}: детализация расходится с контролем")
         raise Discrepancy(key, actual - expected)
 
 
@@ -38,13 +41,25 @@ def validate_funnel(row, kind):
     if kind == "total" and row["FunnelEmpty"]:
         raise FunnelBlock("Воронка общая МП: ISEMPTY сообщает о пустом срезе в части total")
     funnel = row["FunnelRows"]
+    filled, blanks = row["CreatedRows"], row["BlankCreatedRows"]
+    created, raw = row["Created"], row["RawCreated"]
     if funnel is None:
-        if kind != "day" or row["CreatedRows"] is not None or row["Created"] is not None:
+        if kind != "day" or any(v is not None for v in (filled, blanks, created, raw)):
             raise FunnelBlock(f"Воронка общая МП: отсутствует счётчик FunnelRows в части {kind}")
-    elif funnel <= 0 or funnel != row["CreatedRows"] or row["Created"] is None:
-        raise FunnelBlock(f"Воронка общая МП: проверьте FunnelRows, CreatedRows и Created в части {kind}")
-    if kind == "total" and row["RawCreated"] is None:
-        raise FunnelBlock("Воронка общая МП: отсутствует контроль RawCreated в части total")
+        return
+    # COUNT and COUNTBLANK partition the same rows. Only an empty count can
+    # contribute zero here; neither of the monetary values is coalesced.
+    if not funnel or funnel != (filled or 0) + (blanks or 0):
+        raise FunnelBlock(f"Воронка общая МП: не сходятся FunnelRows, CreatedRows и BlankCreatedRows в части {kind}")
+    if kind == "total" and row["QtyWithoutAmountRows"] != 0:
+        raise FunnelBlock("Проверьте QtyWithoutAmountRows: нужен нулевой счётчик строк со штуками без суммы")
+    if not filled:
+        if kind == "total" or created is not None or raw is not None:
+            raise FunnelBlock(f"Нет заполненных сумм для Created и RawCreated в части {kind}")
+        return
+    if created is None or raw is None:
+        raise FunnelBlock(f"При заполненном CreatedRows нужны Created и RawCreated в части {kind}")
+    match(created, raw, "Created")
 
 
 def validate_facts(row, kind):
@@ -61,16 +76,16 @@ def validate_facts(row, kind):
             check(all(row[k] is not None for k in SALES), f"Неполные меры продаж в части {kind}")
         check(sales or row["FunnelRows"], "Нет строк источника за день")
     if kind != "day":
-        for key in (("Revenue", "GP") if kind == "macro" else (*SALES, "Created")):
+        for key in (("Revenue", "GP") if kind == "macro" else SALES):
             raw = row["Raw" + key]
             check(raw is not None, "Нет контроля " + key)
             match(row[key], raw, key)
     if kind == "total":
         for key, (numer, denom) in RATIOS.items():
-            if not row[denom]:
-                check(row[key] is None, "Ожидался пустой результат " + key)
-            else:
-                check(row[key] is not None, "Нет меры " + key)
+            if bool(row[denom]) != (row[key] is not None):
+                error = FunnelBlock if key == "Buyout" else Block
+                raise error(("Нет меры " if row[denom] else "Ожидался пустой результат ") + key)
+            if row[denom]:
                 # The cube returns fractions, not display percentages (0.01 pp).
                 match(row[key], row[numer] / row[denom], key,
                       MONEY_TOLERANCE if key == "Price" else Decimal("0.0001"))
@@ -225,18 +240,22 @@ def funnel_checks(groups, days, *, totals_only=False):
         result[label] = dict(
             empty=None if empty is None else bool(empty),
             funnel_rows=total["FunnelRows"], created_rows=total["CreatedRows"],
+            blank_created_rows=total["BlankCreatedRows"], qty_without_amount_rows=total["QtyWithoutAmountRows"],
             created_present=total["Created"] is not None, raw_created_present=total["RawCreated"] is not None,
             buyout_present=total["Buyout"] is not None,
             sales_rows_complete=bool(total["FactRows"]) and total["FactRows"] == total["CompleteRows"],
-            sales_days=None, funnel_days=None, created_days=None, funnel_sources=None,
+            sales_days=None, funnel_days=None, created_days=None,
         )
+        daily = [] if totals_only else [(d, s, c, r) for (d, s, c), r in groups["day"].items() if d in week]
+        for name, key in (("funnel", "FunnelRows"), ("amount", "CreatedRows"), ("created", "Created")):
+            sources = {(s, c) for _, s, c, r in daily if r[key]}
+            result[label][name + "_sources"] = None if totals_only else len(sources)
+            result[label][name + "_schemes"] = None if totals_only else sorted({s for s, _ in sources})
         if not totals_only:
-            daily = [(d, s, c, r) for (d, s, c), r in groups["day"].items() if d in week]
             result[label].update(
                 sales_days=len({d for d, _, _, r in daily if r["FactRows"]}),
                 funnel_days=len({d for d, _, _, r in daily if r["FunnelRows"]}),
                 created_days=len({d for d, _, _, r in daily if r["Created"] is not None}),
-                funnel_sources=len({(s, c) for _, s, c, r in daily if r["FunnelRows"]}),
             )
     return result
 
@@ -276,6 +295,9 @@ def controls(groups, scope, days):
         check(control["FactRows"], "Не все дни продаж подтверждены")
         if not control["FunnelRows"]:
             raise FunnelBlock("Воронка общая МП: не все дни подтверждены по FunnelRows")
+        if not control["CreatedRows"]:
+            raise FunnelBlock("Воронка общая МП: не все дни подтверждены по CreatedRows")
+        match(control["Created"], control["RawCreated"], "Created")
         reconcile(by_day[day], control, BRIDGE)
 
     pair = [totals[days[6]], totals[days[13]]]
@@ -295,6 +317,7 @@ def controls(groups, scope, days):
         return {s: [len(a), len(b)] for s, (a, b) in sources[key].items()}
 
     info = dict(channel=channel, market=market, schemes=list(schemes), cabinet_count=len(cabinets),
+                unavailable_funnel_fields=list(UNAVAILABLE_FUNNEL[market]),
                 blank_cabinet_groups=sum(c is None for _, c in roster),
                 sales_cabinets_by_scheme=counts("FactRows"), funnel_cabinets_by_scheme=counts("FunnelRows"),
                 created_cabinets_by_scheme=counts("Created"))
@@ -407,7 +430,7 @@ def investigate(request, fetch):
         # Curated prose may contain monetary examples. Only IDs and controlled
         # status labels belong to the external verification format.
         rules = {c.id: c.body if full else c.status for c in knowledge.select(cards, *scope[:2], ["sales", "buyout"])}
-        required = {"MP-01", "WEEK-01", "SALES-01", "GP-01", "FUN-01", "TMZ-01"}
+        required = {"MP-01", "WEEK-01", "SALES-01", "GP-01", "FUN-01", "FUN-02", "TMZ-01"}
         if scope[:2] == ("CL", "YD"):
             required.add("CL-YD-001")
         if scope[0] == "ЕКОМ":
@@ -432,6 +455,7 @@ def investigate(request, fetch):
         macro = profiles(pair, macros, full)
         step = "output"
         result = dict(status="PRELIMINARY", output_mode=mode, scope=info, row_counts=counts,
+                      funnel_checks=funnel_checks(groups, days),
                       version_checked=data.get("data_version") is not None,
                       periods=[[str(days[i]), str(days[i+6])] for i in (0, 7)],
                       checks=dict(days=14, direct_measures=True, ratios=True, macro_totals=True),
@@ -443,6 +467,10 @@ def investigate(request, fetch):
                               "Проценты и средняя цена при неположительном знаменателе не интерпретируются.",
                               "Все МАКРО по коду. Приоритеты выбирает аналитик. Причины требуют проверки."])
         result["limits"].append("Исключены все операции кабинетов без названия и с B2B в начале или конце названия.")
+        if any(t["BlankCreatedRows"] for t in pair):
+            result["limits"].append("Есть строки воронки без order_amount. Это не число заказов. Полнота загрузки не подтверждена.")
+        if "shows" in info["unavailable_funnel_fields"]:
+            result["limits"].append("WB: общие показы недоступны. CTR и конверсии от показов не рассчитывать.")
         if scope[0] == "CL":
             result["limits"].append("CL: выкупаемость только для всей пары. Подтвердите охват централизованной воронки.")
         return bounded(result)

@@ -6,8 +6,8 @@ import { resolve } from "node:path"
 import * as bridge from "../.opencode/plugins/weekly-profit/bridge.js"
 
 const root = resolve(import.meta.dir, "..")
-const [request, table] = JSON.parse(execFileSync("python3", ["-B", "-E", "-s", "-S", "-X", "utf8", "-c",
-  "import json; from analytics.test_market import REQUEST,fixture; print(json.dumps([REQUEST, fixture()]))",
+const [request, table, sparse] = JSON.parse(execFileSync("python3", ["-B", "-E", "-s", "-S", "-X", "utf8", "-c",
+  "import json; from analytics.test_market import REQUEST,fixture,sparse_fixture; print(json.dumps([REQUEST, fixture(), sparse_fixture()]))",
 ], { cwd: root, encoding: "utf8" }))
 
 function fixture(data = table) {
@@ -124,6 +124,29 @@ test("a missing weekly funnel counter returns only safe checks from the same SSA
   expect(JSON.stringify(result)).not.toMatch(/9654321|PRIVATE_|cab-a|private-version|"(rows|totals|profiles|Created|RawCreated)":/)
 })
 
+test("sparse amounts reconcile once; quantity without an amount blocks without disclosure", async () => {
+  const data = structuredClone(sparse)
+  const { run, calls } = fixture(data)
+  const result = await run({ output_mode: "percent_only" })
+  expect(calls).toHaveLength(1)
+  expect(result).toMatchObject({
+    status: "PRELIMINARY", totals: { created_revenue_growth_pct: 20, buyout_pct: [80, 100] },
+    funnel_checks: {
+      base: { funnel_rows: 70, created_rows: 14, blank_created_rows: 56, qty_without_amount_rows: 0,
+        funnel_sources: 2, amount_sources: 1, created_sources: 1, created_schemes: ["C&C"] },
+      current: { funnel_rows: 84, created_rows: 21, blank_created_rows: 63 },
+    },
+  })
+  const week = data.rows.find(r => r[0] === "total")
+  week[data.columns.indexOf("[QtyWithoutAmountRows]")] = 1
+  week[data.columns.indexOf("[RawCreated]")] = 9654321
+  const blocked = await fixture(data).run()
+  expect(blocked).toMatchObject({ status: "BLOCKED", step: "market",
+    funnel_checks: { base: { qty_without_amount_rows: 1, funnel_schemes: ["C&C", "DBS"] } } })
+  expect(blocked).not.toHaveProperty("totals")
+  expect(JSON.stringify([result, blocked])).not.toMatch(/PRIVATE_|9654321|cab-|private-version|"(rows|Created|RawCreated|created_revenue|gp|revenue)":/)
+})
+
 test("scope and weekly checks coexist without daily conclusions or raw identifiers", async () => {
   const data = structuredClone(table)
   data.rows.find(r => r[0] === "scope")[4] = "private-cabinet "
@@ -139,7 +162,8 @@ test("scope and weekly checks coexist without daily conclusions or raw identifie
     },
     funnel_checks: {
       base: { funnel_rows: null, sales_days: null, created_days: null },
-      current: { funnel_rows: 7, funnel_days: null, funnel_sources: null },
+      current: { funnel_rows: 7, funnel_days: null, funnel_sources: null, amount_sources: null,
+        created_sources: null, created_schemes: null, amount_schemes: null, funnel_schemes: null },
     },
   })
   expect(JSON.stringify(result)).not.toMatch(/private|PRIVATE_|cab-a|"(rows|totals|profiles|Created|RawCreated)":/)
@@ -195,7 +219,10 @@ test("unexpected diagnostic fields from a damaged market worker never reach the 
       await cp(resolve(root, name), resolve(dir, name), { recursive: true })
     }
     const counts = { scope: 0, total: 2, day: 0, macro: 0 }
+    const checks = (await fixture().run()).funnel_checks
     for (const invalid of [{ row_counts: { ...counts, extra: "PRIVATE_VALUE" } },
+      { funnel_checks: { ...checks, base: { ...checks.base, created_schemes: ["PRIVATE_VALUE"] } } },
+      { funnel_checks: { ...checks, base: { ...checks.base, blank_created_rows: "PRIVATE_VALUE" } } },
       { scope_checks: { scope: { cabinet_errors: { PRIVATE_VALUE: 1 } }, day: {} } }]) {
       const out = { result: { status: "BLOCKED", step: "market", reason: "Ошибка", output_mode: "percent_only",
         row_counts: counts, ...invalid } }
