@@ -774,6 +774,18 @@ class Market(unittest.TestCase):
                 p = profiles([base, pair[1]], {"A": [base, pair[1]]}, False)
                 self.assertIsNone(p["profiles"][0]["growth_gap_contribution_pp"])
 
+    def test_slower_decline_within_macro_can_still_widen_market_gap(self):
+        from decimal import Decimal as D
+        from .weekly_market import profiles
+        # A initially contributes 10% of turnover and 20% of profit.
+        def part(rev, gp):
+            return dict(Revenue=D(rev), GP=D(gp))
+        pair = [part(1000, 100), part(950, 92)]
+        codes = {"A": [part(100, 20), part(50, 12)], "B": [part(900, 80), part(900, 80)]}
+        a = profiles(pair, codes, False)["profiles"][0]
+        self.assertEqual(a["growth_gap_contribution_pp"], -3)
+        self.assertEqual(a.get("gp_minus_revenue_growth_pp"), 10)
+
     def test_growth_gap_uses_unrounded_contributions_and_has_its_own_control(self):
         from decimal import Decimal as D
         from .weekly import Discrepancy

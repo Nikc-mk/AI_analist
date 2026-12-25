@@ -1,0 +1,280 @@
+"""Synthetic market and item controls, one common fact per day across all schemes."""
+from datetime import date
+from fractions import Fraction
+import json
+from random import Random
+import unittest
+
+from .test_market import COLUMNS, REQUEST, fixture, rows, update
+
+
+def item_fixture(codes=("A", "B"), end=date(2026, 12, 20)):
+    data = fixture(end)
+    data["columns"].append("[Товар_Но]")
+    for r in data["rows"]:
+        r.append(None)
+    # A has a repeat item and two non-overlapping items. B is entirely comparable.
+    # The first week of A is 420 / 140, the second 770 / 56 (turnover / profit).
+    for i, macro in enumerate(rows(data, "macro")):
+        code = macro[6]
+        if code not in codes:
+            continue
+        current = i >= 21
+        item = ("repeat" if i % 21 < 12 else ("in" if current else "out")) if code == "A" else "id-" + code
+        qty = 1 + int(code == "A" and current)
+        cost = (80 if current else 50) if code == "A" else 10
+        control = macro.copy()
+        control[0] = "detail"
+        update(control, Qty=qty, RawQty=qty, Cost=cost, RawCost=cost, CompleteRows=1)
+        part = control.copy()
+        part[0], part[-1] = "item", item
+        data["rows"].extend((control, part))
+    data["row_count"] = len(data["rows"])
+    return data
+
+
+def extra_items(data, moves):
+    """Split one A day in each week without changing any financial total."""
+    for w, day in enumerate((20261213, 20261220)):
+        base = rows(data, "item", DayKey=day, **{"МАКРО код": "A"})[0]
+        for i, delta in enumerate(moves):
+            part = base.copy()
+            part[-1] = f"item-{i:03}"
+            gp = delta * w
+            update(part, Revenue=0, RawRevenue=0, GP=gp, RawGP=gp, Qty=0, RawQty=0, Cost=0, RawCost=0)
+            data["rows"].append(part)
+        value = base[COLUMNS.index("GP")] - w * sum(moves)
+        update(base, GP=value, RawGP=value)
+        for kind in ("detail", "macro", "day", "total"):
+            r = rows(data, kind, DayKey=day)[0]
+            count = r[COLUMNS.index("FactRows")] + len(moves)
+            update(r, FactRows=count)
+            if kind != "macro":
+                update(r, CompleteRows=count)
+    data["row_count"] = len(data["rows"])
+    return data
+
+
+class MarketItems(unittest.TestCase):
+    def run_case(self, data=None, codes=("A", "B"), **options):
+        from .market_items import investigate
+        self.calls = []
+
+        def fetch(step, query, limit):
+            self.calls.append((step, query, limit))
+            return data if data is not None else item_fixture(codes)
+
+        return investigate(REQUEST | {"inspect_macros": list(codes)} | options, fetch)
+
+    def test_market_and_items_share_one_reconciled_run(self):
+        result = self.run_case()
+        self.assertEqual(result["status"], "PRELIMINARY", result)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(result["output_mode"], "percent_only")
+        self.assertEqual(result["scope"]["schemes"], ["C&C", "DBS", "express", "FBS"])
+        self.assertEqual(result["rules"]["SKU-01"], "detected")
+        self.assertEqual(result["macro"]["count"], 4)
+        self.assertEqual(result["row_counts"]["item"], 28)
+        self.assertTrue(result["checks"]["item_totals"])
+        page = result["item_profiles"]
+        self.assertEqual((page["count"], page["shown"], page["next_offset"]), (4, 4, None))
+        a, b = page["categories"]
+        self.assertEqual((a["key"], a["count"], a["selected"], a["share"]), ("A", 3, 2, 1))
+        self.assertEqual((b["key"], b["selected"], b["share"]), ("B", 0, None))
+        self.assertEqual(a["presence"]["only_base"]["declines_share_pct"], 55.56)
+        self.assertEqual(a["presence"]["both"]["declines_share_pct"], 44.44)
+        self.assertEqual(a["presence"]["only_current"]["offsets_share_pct"], 100)
+        self.assertEqual(a["gp_minus_revenue_growth_pp"], -143.33)
+        by_item = {p["key"]: p for p in page["profiles"]}
+        repeat = by_item["repeat"]
+        self.assertEqual(repeat["qty"], [4, 8])
+        self.assertEqual(repeat["active_days"], [4, 4])
+        self.assertEqual(repeat["average_price_growth_pct"], -8.33)
+        self.assertEqual(repeat["unit_gp_growth_pct"], -80)
+        self.assertEqual(repeat["markup_pct"], [40, 10])
+        self.assertEqual(repeat["margin_pct"], [33.33, 7.27])
+        # -48 over a market baseline of 210; +200 over a baseline of 700.
+        self.assertEqual(repeat["gp_growth_contribution_pp"], -22.86)
+        self.assertEqual(repeat["revenue_growth_contribution_pp"], 28.57)
+        self.assertEqual(repeat["growth_gap_contribution_pp"], -51.43)
+        self.assertEqual(by_item["out"]["presence"], "only_base")
+        self.assertEqual(by_item["in"]["presence"], "only_current")
+        self.assertIsNone(by_item["out"]["gp_growth_pct"])
+        self.assertEqual(by_item["out"]["gp_sign"], [1, None])
+        self.assertEqual(by_item["in"]["delta_gp_sign"], 1)
+        self.assertEqual(by_item["id-B"]["growth_gap_contribution_pp"], 50)
+        self.assertNotRegex(json.dumps(result), r'"(?:revenue|gp|cost|average_price|unit_gp|delta_gp|RawGP|rows)":|cab-a|private-version')
+
+    def test_missing_days_and_balancing_errors_do_not_pass(self):
+        for field in ("Qty", "Cost", "GP", "Revenue"):
+            data = item_fixture()
+            one, two = rows(data, "item", **{"МАКРО код": "A"})[:2]
+            for row, difference in ((one, 1), (two, -1)):
+                value = row[COLUMNS.index(field)] + difference
+                update(row, **{field: value, "Raw" + field: value})
+            result = self.run_case(data)
+            self.assertEqual(result["status"], "BLOCKED")
+            self.assertFalse({"totals", "macro", "item_profiles"} & result.keys())
+        data = item_fixture()
+        data["rows"].remove(rows(data, "item")[0])
+        data["row_count"] -= 1
+        self.assertEqual(self.run_case(data)["status"], "BLOCKED")
+
+    def test_scoped_dax_for_six_markets_and_month_boundary(self):
+        from .scope import MATRIX
+        end = date(2027, 1, 4)
+        for (channel, market), schemes in MATRIX.items():
+            data = item_fixture(end=end)
+            for r in data["rows"]:
+                r[1:3] = [channel, market]
+                if r[4]:
+                    r[3] = schemes["abcd".index(r[4][-1]) % len(schemes)]
+                if r[6] == "B":
+                    r[6] = 'B"2'
+            result = self.run_case(data, ("A", 'B"2'), channel=channel, market=market, end_date=end.isoformat())
+            self.assertEqual(result["status"], "PRELIMINARY", result)
+            self.assertEqual(result["periods"], [["2026-12-22", "2026-12-28"], ["2026-12-29", "2027-01-04"]])
+            self.assertEqual(result["scope"]["schemes"], list(schemes))
+            self.assertEqual(len(self.calls), 1)
+            _, q, limit = self.calls[0]
+            self.assertEqual(limit, 10000)
+            self.assertEqual(q.count("EVALUATE"), 1)
+            self.assertIn('TREATAS({"A", "B""2"}, \'Справочник товар\'[МАКРО код])', q)
+            self.assertIn("'Справочник товар'[Товар_Но]", q)
+            self.assertEqual(q.count('"Товар_Но", BLANK()'), 6)
+            self.assertNotRegex(q, "Выкупаемость|Рекламн|Остатки|TOPN|ПЛАН код")
+            for kind in ("day", "macro", "detail", "item"):
+                section = q.split(f"VAR __{kind}Rows = ")[1].split("\n)")[0]
+                self.assertEqual("__Focus" in section, kind in ("detail", "item"))
+                for key in ("Channel", "Market", "Scheme", "Cabinet"):
+                    self.assertIn(f"__{key}Filter", section)
+                self.assertIn("DATE(2026, 12, 22), DATE(2027, 1, 4)", section)
+
+    def test_bad_arguments_are_rejected_before_fetch(self):
+        for options in [dict(inspect_macros=v) for v in (None, "A", [], [False], [None], [" A"], ["A", "A"],
+                                                       ["A", "B", "C", "D"], ["A\nB"], ["A"*151])] + [
+                dict(item_offset=False), dict(item_offset=10000), dict(item_offset=-1), dict(scheme="DBS"),
+                dict(item="id"), dict(cabinet="cab-a"), dict(output_mode="unknown"), dict(query="EVALUATE")]:
+            with self.subTest(options=options):
+                result = self.run_case(**options)
+                self.assertEqual((result["status"], result["step"]), ("BLOCKED", "input"))
+                self.assertFalse(self.calls)
+
+    def test_corrupt_rows_cannot_supply_a_partial_answer_or_diagnostics_with_amounts(self):
+        for kind, field, value in [
+                ("detail", "RawGP", 9654321), ("detail", "Qty", None), ("item", "CompleteRows", 0),
+                ("item", "RawCost", 9654321), ("item", "RawQty", 1.001), ("item", "FactRows", None),
+                ("item", "Канал", "ЕКОМ"), ("item", "Кабинет", "private"), ("item", "DayKey", 20261221),
+                ("item", "МАКРО код", "new"), ("item", "Created", 9654321), ("item", "Товар_Но", "id-B"),
+                ("item", "Товар_Но", 2**53), ("item", "Товар_Но", None), ("item", "Товар_Но", " "),
+                ("macro", "Товар_Но", "private"), ("day", "Кабинет", "B2B-private"),
+                ("total", "QtyWithoutAmountRows", 1)]:
+            data = item_fixture()
+            rows(data, kind)[0][data["columns"].index("[" + field + "]")] = value
+            result = self.run_case(data)
+            self.assertEqual(result["status"], "BLOCKED", (kind, field, value))
+            self.assertNotRegex(json.dumps(result), '9654321|private|cab-|"(totals|macro_key|item_profiles|rules)":')
+        data = item_fixture()
+        data["rows"].append(rows(data, "item")[0].copy())
+        data["row_count"] += 1
+        self.assertEqual(self.run_case(data)["status"], "BLOCKED")
+        for data in [item_fixture(("A",)), item_fixture() | dict(truncated=True), fixture()]:
+            self.assertEqual(self.run_case(data)["status"], "BLOCKED")
+        self.assertEqual(self.run_case(codes=("missing",))["status"], "BLOCKED")
+
+    def test_zero_and_negative_facts_do_not_mean_missing_and_a01_is_not_a_decline(self):
+        data = extra_items(item_fixture(), [-10, 10])
+        first = rows(data, "item", DayKey=20261213, **{"МАКРО код":"A"})
+        update(first[-2], GP=-20, RawGP=-20)
+        update(first[-1], GP=20, RawGP=20)
+        result = self.run_case(data)
+        page = result["item_profiles"]
+        self.assertEqual(page["categories"][0]["a01_count"], 1)
+        loss, gain = [next(p for p in page["profiles"] if p["key"] == k) for k in ("item-001", "item-000")]
+        self.assertEqual(gain["presence"], "both")
+        self.assertEqual(gain["qty"], [0, 0])
+        self.assertTrue(gain["a01"])
+        self.assertEqual(gain["delta_gp_sign"], 1)
+        self.assertIsNone(gain["gp_growth_pct"])
+        self.assertIsNone(gain["unit_gp_growth_pct"])
+        self.assertEqual(gain["markup_pct"], [None, None])
+        self.assertFalse(loss["a01"])
+        self.assertEqual(loss["delta_gp_sign"], -1)
+        self.assertEqual(loss["margin_pct"], [None, None])
+
+    def test_missing_week_and_full_mode_use_same_controls(self):
+        codes = ("new", "A", "B")
+        data = item_fixture(codes)
+        data.pop("data_version")
+        relative = self.run_case(data, codes)
+        calls = self.calls
+        full = self.run_case(data, codes, output_mode="full")
+        self.assertEqual(calls, self.calls)
+        self.assertFalse(full["version_checked"])
+        self.assertEqual(full["checks"], relative["checks"])
+        for p, q in zip(relative["item_profiles"]["profiles"], full["item_profiles"]["profiles"], strict=True):
+            self.assertEqual(set(q) - set(p), {"revenue", "gp", "delta_gp", "delta_revenue", "average_price", "unit_gp"})
+            self.assertEqual(p, {k: q[k] for k in p})
+        new = full["item_profiles"]["profiles"][0]
+        self.assertEqual(new["gp"], [None, 35])
+        self.assertEqual(new["presence"], "only_current")
+        self.assertEqual(new["growth_gap_contribution_pp"], 1.67)
+        self.assertIsNone(new["gp_minus_revenue_growth_pp"])
+
+    def test_paged_profiles_are_complete_stable_and_distinct_from_coverage(self):
+        data = extra_items(item_fixture(), [-1] * 100 + [50, 50])
+        for mode in ("full", "percent_only"):
+            first = self.run_case(data, output_mode=mode)
+            page = first["item_profiles"]
+            self.assertLess(page["shown"], page["categories"][0]["selected"])
+            self.assertGreaterEqual(page["categories"][0]["share"], .8)
+            self.assertLess(page["categories"][0]["shown_selected"], page["categories"][0]["selected"])
+            self.assertEqual({p["macro_key"] for p in page["profiles"]}, {"A", "B"})
+            self.assertTrue({"out", "repeat", "in", "item-100", "item-101"} <= {p["key"] for p in page["profiles"]})
+            data["rows"].reverse()
+            self.assertEqual(first, self.run_case(data, output_mode=mode))
+            seen = set()
+            while True:
+                page = first["item_profiles"]
+                self.assertLessEqual(len(json.dumps(first, ensure_ascii=False, separators=(",", ":")).encode()), 48640)
+                self.assertEqual(page["offset"], len(seen))
+                self.assertEqual(len(page["profiles"]), page["shown"])
+                self.assertGreater(page["shown"], 0)
+                self.assertLessEqual(page["shown"], 32)
+                for category in page["categories"]:
+                    shown = [p for p in page["profiles"] if p["macro_key"] == category["key"]]
+                    self.assertEqual(category["shown"], len(shown))
+                    self.assertEqual(category["shown_selected"], sum(p["in_loss_selection"] for p in shown))
+                for p in page["profiles"]:
+                    self.assertNotIn(p["key"], seen)
+                    seen.add(p["key"])
+                if page["next_offset"] is None:
+                    break
+                first = self.run_case(data, output_mode=mode, item_offset=page["next_offset"])
+            self.assertEqual(len(seen), 106)
+            self.assertEqual(self.run_case(data, output_mode=mode, item_offset=106)["status"], "BLOCKED")
+
+    def test_random_partitions_against_exact_rational_controls(self):
+        rng = Random(356)
+        for _ in range(36):
+            changes = [rng.randrange(-100, 101) for _ in range(rng.randrange(1, 14))]
+            data = extra_items(item_fixture(), changes)
+            rng.shuffle(data["rows"])
+            page = self.run_case(data)["item_profiles"]
+            # A: -60 from the disappearing item, +24 from the appearing one.
+            expected = {"out": -60, "in": 24, "repeat": -48-sum(changes)}
+            expected.update({f"item-{i:03}": v for i, v in enumerate(changes)})
+            declines = -sum(min(0, v) for v in expected.values())
+            selected = 0
+            for p in page["profiles"]:
+                if p["macro_key"] != "A":
+                    continue
+                delta = expected[p["key"]]
+                revenue = {"out": -180, "in": 330, "repeat": 200}.get(p["key"], 0)
+                gap = Fraction(100*delta, 210) - Fraction(100*revenue, 700)
+                self.assertEqual(p["growth_gap_contribution_pp"], float(round(gap, 2)))
+                if p["in_loss_selection"]:
+                    self.assertLess(delta, 0)
+                    selected -= delta
+            self.assertGreaterEqual(5*selected, 4*declines)
+            self.assertEqual(page["categories"][0]["share"], selected/declines)

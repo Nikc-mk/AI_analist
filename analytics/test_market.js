@@ -6,11 +6,11 @@ import { resolve } from "node:path"
 import * as bridge from "../.opencode/plugins/weekly-profit/bridge.js"
 
 const root = resolve(import.meta.dir, "..")
-const [request, table, sparse] = JSON.parse(execFileSync("python3", ["-B", "-E", "-s", "-S", "-X", "utf8", "-c",
-  "import json; from analytics.test_market import REQUEST,fixture,sparse_fixture; print(json.dumps([REQUEST, fixture(), sparse_fixture()]))",
+const [request, table, sparse, items] = JSON.parse(execFileSync("python3", ["-B", "-E", "-s", "-S", "-X", "utf8", "-c",
+  "import json; from analytics.test_market import REQUEST,fixture,sparse_fixture; from analytics.test_market_items import item_fixture; print(json.dumps([REQUEST, fixture(), sparse_fixture(), item_fixture()]))",
 ], { cwd: root, encoding: "utf8" }))
 
-function fixture(data = table) {
+function fixture(data = table, tool = bridge.weeklyMarket) {
   const calls = [], actions = [], updates = []
   const context = { agent: "build", signal: new AbortController().signal, progress: async event => updates.push(event) }
   const source = {
@@ -22,9 +22,52 @@ function fixture(data = table) {
     },
   }
   const authorize = async (action, resources) => actions.push([action, resources])
-  const run = (options = {}, check = authorize) => bridge.weeklyMarket(root, { ...request, ...options }, context, source, check)
+  const run = (options = {}, check = authorize) => tool(root, { ...request, ...options }, context, source, check)
   return { run, context, actions, calls, source, updates }
 }
+
+test("market item drill verifies the whole pair and releases only item profiles by default", async () => {
+  const { run, calls, actions, updates } = fixture(items, bridge.weeklyMarketItems)
+  const result = await run({ inspect_macros: ["A", "B"] })
+  expect(result).toMatchObject({ status: "PRELIMINARY", output_mode: "percent_only", checks: { item_totals: true },
+    item_profiles: { count: 4, shown: 4 }, macro: { count: 4 } })
+  expect(actions.map(([name]) => name)).toEqual(["weekly_market_items", "read", "read", "shell", "ssas_execute_query"])
+  expect(actions[1][1]).toContain("analytics/market_items.py")
+  expect(calls).toHaveLength(1)
+  expect(JSON.stringify({ result, updates })).not.toMatch(/PRIVATE_|private-version|cab-|EVALUATE|"(gp|revenue|cost|unit_gp|average_price|delta_gp|delta_revenue|rows)":/)
+  const fullRun = fixture(items, bridge.weeklyMarketItems)
+  const full = await fullRun.run({ inspect_macros: ["A", "B"], output_mode: "full" })
+  expect(full.status).toBe("PRELIMINARY")
+  expect(full.item_profiles.profiles.find(p => p.key === "repeat")).toMatchObject({
+    gp: [80, 32], average_price: [60, 55], unit_gp: [20, 4], delta_gp: -48,
+  })
+  expect(fullRun.calls).toEqual(calls)
+})
+
+test("item permissions, required codes, filters and failures are enforced before disclosing results", async () => {
+  const data = structuredClone(items)
+  const { run, calls, context } = fixture(data, bridge.weeklyMarketItems)
+  const input = { inspect_macros: ["A", "B"] }
+  context.agent = "manager"
+  await expect(run(input)).rejects.toThrow("Build")
+  context.agent = "build"
+  await expect(run(input, async action => {
+    if (action === "ssas_execute_query") throw Error("denied")
+  })).rejects.toThrow("denied")
+  for (const invalid of [{}, { ...input, item: "x" }, { ...input, scheme: "FBS" }, { ...input, cabinet: "cab-a" }]) {
+    expect(await run(invalid)).toMatchObject({ status: "BLOCKED", step: "input" })
+  }
+  expect(calls).toHaveLength(0)
+  data.rows.find(r => r[0] === "item")[data.columns.indexOf("[RawGP]")] = 9654321
+  const blocked = await run(input)
+  expect(blocked).toMatchObject({ status: "BLOCKED", step: "items", row_counts: { item: 28, detail: 28 } })
+  expect(JSON.stringify(blocked)).not.toMatch(/9654321|private|cab-|"(item_profiles|totals|profiles|rows)":/)
+  expect(calls).toHaveLength(1)
+  data.truncated = true
+  const cut = await run(input)
+  expect(cut).toMatchObject({ status: "BLOCKED", step: "market" })
+  expect(cut.reason).toContain("усечён")
+})
 
 test("one Build call returns both weeks and all macros without amounts by default", async () => {
   const { run, calls, actions, updates } = fixture()
@@ -235,6 +278,22 @@ test("unexpected diagnostic fields from a damaged market worker never reach the 
       const blocked = await bridge.weeklyMarket(dir, request, context, source, async () => {})
       expect(JSON.stringify(blocked)).not.toContain("PRIVATE_VALUE")
       expect(blocked).toMatchObject({ status: "BLOCKED", step: "worker" })
+    }
+    const input = { ...request, inspect_macros: ["A", "B"] }
+    const { run } = fixture(items, bridge.weeklyMarketItems)
+    const { source: _, audit, ...verified } = await run(input)
+    const page = verified.item_profiles
+    for (const invalid of [
+      { ...page, profiles: [{ ...page.profiles[0], unexpected: "PRIVATE_VALUE" }, ...page.profiles.slice(1)] },
+      { ...page, shown: 1 }, { ...page, next_offset: 1 }, { ...page, categories: page.categories.slice(1) },
+    ]) {
+      const out = { result: { ...verified, item_profiles: invalid } }
+      const worker = `import json\nprint(json.dumps(dict(step="market", query="EVALUATE\\nROW(\\"x\\",1)", max_rows=10000)),flush=True)\ninput()\nprint(${JSON.stringify(JSON.stringify(out))})\n`
+      await writeFile(resolve(dir, "analytics/market_items.py"), worker)
+      const blocked = await bridge.weeklyMarketItems(dir, input, context, source, async () => {})
+      expect(blocked).toMatchObject({ status: "BLOCKED", step: "worker" })
+      expect(blocked.audit).toHaveLength(1)
+      expect(JSON.stringify(blocked)).not.toContain("PRIVATE_VALUE")
     }
   } finally {
     await rm(dir, { recursive: true, force: true })

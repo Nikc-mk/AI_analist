@@ -7,11 +7,12 @@ import sys
 
 import knowledge
 from . import p1
-from .market_dax import COLUMNS, DAY_KEY, FIELDS, KEY_FLAGS, LIMIT, SALES, TOTAL_FIELDS, parameters, query
+from .market_dax import (COLUMNS, DAY_KEY, DRILL_FIELDS, FIELDS, KEY_FLAGS, LIMIT, SALES, TOTAL_FIELDS,
+                         parameters, query)
 from .scope import UNAVAILABLE_FUNNEL, DataVersionError, blank_cabinet, check_version, is_b2b, valid_name
 from .weekly import (Block, Discrepancy, check, exchange,
                      macro_code, numeric_cell, rounded, send, table_rows)
-from .weekly_dax import DIMS, MACRO, MONEY_TOLERANCE
+from .weekly_dax import DIMS, ITEM, MACRO, MONEY_TOLERANCE
 from .weekly_output import MAX_BYTES
 
 
@@ -27,7 +28,7 @@ class FunnelBlock(Block):
 
 
 def match(actual, expected, key, tolerance=MONEY_TOLERANCE):
-    if key in (*COUNTS, "Qty"):
+    if key in (*COUNTS, "Qty", "RawQty"):
         tolerance = 0
     if abs(actual - expected) > tolerance:
         if key in FUNNEL:
@@ -160,11 +161,13 @@ def scope_checks(rows, scope):
     return checks, None
 
 
-def split(data, scope, days, counts, diagnostics):
+def split(data, scope, days, counts, diagnostics, codes=()):
     channel, market, _ = scope
-    groups = {k: {} for k in FIELDS}
+    fields = DRILL_FIELDS if codes else FIELDS
+    groups = {k: {} for k in fields}
     calendar = {day.strftime("%Y%m%d"): day for day in days}
-    rows = list(table_rows(data, set(COLUMNS), LIMIT))
+    columns = {*COLUMNS, ITEM} if codes else set(COLUMNS)
+    rows = list(table_rows(data, columns, LIMIT))
     checks, issue = scope_checks(rows, scope)
     if issue:
         diagnostics["scope_checks"] = checks
@@ -183,8 +186,10 @@ def split(data, scope, days, counts, diagnostics):
         scheme, cabinet = row[DIMS[2]], row[DIMS[3]]
         if kind not in ("scope", "day"):
             check(scheme is None and cabinet is None, "Лишний фильтр кабинета или схемы")
-        if kind != "macro":
+        if kind not in ("macro", "detail", "item"):
             check(row[MACRO] is None, "Лишний фильтр МАКРО")
+        if kind != "item":
+            check(row.get(ITEM) is None, "Лишний фильтр товара")
         value = row[DAY_KEY]
         if kind == "scope":
             check(value is None, "Лишний DayKey в части scope")
@@ -198,13 +203,19 @@ def split(data, scope, days, counts, diagnostics):
             check(day is not None, f"DayKey вне заданных недель в части {kind}")
             if kind == "total":
                 key = day
-            elif kind == "macro":
+            elif kind in ("macro", "detail", "item"):
                 key = (day, macro_code(row))
+                if kind != "macro":
+                    check(key[1] in codes, "В детализации есть незапрошенный МАКРО")
+                if kind == "item":
+                    sku = row[ITEM]
+                    check(valid_name(sku) or (type(sku) is int and abs(sku) < 2**53), "Некорректный ключ товара")
+                    key = (*key, str(sku))
             else:
                 key = (day, scheme, cabinet)
         check(key not in groups[kind], "Дубликат в части " + kind)
         for name in TOTAL_FIELDS:
-            if name not in FIELDS[kind]:
+            if name not in fields[kind]:
                 check(row[name] is None, "Лишнее значение в части " + kind)
             elif row[name] is not None:
                 integer = name in COUNTS or name == "FunnelEmpty"
@@ -359,26 +370,29 @@ def overview(pair, full):
     return result
 
 
-def profiles(pair, macros, full):
-    # Each week was reconciled before rounding. Use the P1 selector at macro
-    # grain, without treating categories as offers or rounding the control totals.
-    raw = {code or "": p1.raw_change([r["GP"] if r else 0 for r in values]) for code, values in macros.items()}
+def profiles(pair, parts, full, *, control=None):
+    # Coverage is local to this partition. All contributions use the same
+    # market denominators, even when the partition is a single macro's items.
+    if control is None:
+        control = pair
+    raw = {code or "": p1.raw_change([r["GP"] if r else 0 for r in values]) for code, values in parts.items()}
     coverage = p1.loss_coverage(raw, include_subcent=True)
     selected = {p["key"] or None for p in coverage["positions"]}
     losses = covered = Decimal(0)
     changes = {"Revenue": Decimal(0), "GP": Decimal(0)}
     gap_sum = Decimal(0)
     details = []
-    for code in sorted(macros, key=lambda x: x or ""):
-        values = macros[code]
+    for code in sorted(parts, key=lambda x: x or ""):
+        values = parts[code]
         presence = "both" if all(values) else "only_base" if values[0] else "only_current"
         detail = dict(key=code, presence=presence, in_loss_selection=code in selected)
-        contributions = {}
+        contributions, rates = {}, {}
         for key, name in (("Revenue", "revenue"), ("GP", "gp")):
             a, b = [v[key] if v else None for v in values]
             delta = (b or 0) - (a or 0)
             changes[key] += delta
-            detail[name + "_growth_pct"] = rounded(growth(a, b))
+            rates[key] = growth(a, b)
+            detail[name + "_growth_pct"] = rounded(rates[key])
             detail["delta_" + name + "_sign"] = sign(delta)
             base = pair[0][key]
             contributions[key] = 100 * delta / base if base > 0 else None
@@ -392,17 +406,21 @@ def profiles(pair, macros, full):
                     covered -= delta
         gap = growth_gap(contributions)
         detail["growth_gap_contribution_pp"] = rounded(gap)
+        detail["gp_minus_revenue_growth_pp"] = rounded(growth_gap(rates))
         if gap is not None:
             gap_sum += gap
         details.append(detail)
+    expected_rates = {}
     for key, value in changes.items():
-        expected = pair[1][key] - pair[0][key]
+        expected = p1.raw_change([r[key] if r else 0 for r in control])
         match(value, expected, key)
+        expected_rates[key] = None
         if pair[0][key] > 0:
-            match(100 * value / pair[0][key], 100 * expected / pair[0][key], key + " pp")
-    market_gap = growth_gap({k: growth(pair[0][k], pair[1][k]) for k in changes})
-    if market_gap is not None:
-        match(gap_sum, market_gap, "МАКРО: разрыв темпов роста валовой прибыли и оборота")
+            expected_rates[key] = 100 * expected / pair[0][key]
+            match(100 * value / pair[0][key], expected_rates[key], key + " pp")
+    expected_gap = growth_gap(expected_rates)
+    if expected_gap is not None:
+        match(gap_sum, expected_gap, "МАКРО: разрыв темпов роста валовой прибыли и оборота")
     check(covered >= Decimal(str(p1.TARGET)) * losses, "Недостаточно покрытия снижений валовой прибыли")
     check(coverage["share"] == (float(covered / losses) if losses else None), "Неверная доля снижений валовой прибыли")
     return dict(count=len(details), selected=len(selected), share=coverage["share"], target=p1.TARGET,
@@ -410,49 +428,66 @@ def profiles(pair, macros, full):
 
 
 def bounded(result):
-    """Keep every derived profile. Transmit repeated field names once if needed."""
+    """Keep every macro. Only the already verified item profiles can be paged."""
     budget = MAX_BYTES - 512  # reserve the single audit entry and source added by the bridge
+    page = result.get("item_profiles")
 
-    def size():
-        return len(json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
+    def fits():
+        if page:
+            page["shown"] = len(page["profiles"])
+            end = page["offset"] + page["shown"]
+            page["next_offset"] = end if end < page["count"] else None
+            for category in page["categories"]:
+                shown = [p for p in page["profiles"] if p["macro_key"] == category["key"]]
+                category["shown"] = len(shown)
+                category["shown_selected"] = sum(p["in_loss_selection"] for p in shown)
+        return len(json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()) <= budget
 
-    if size() > budget:
+    if not fits():
         macro = result["macro"]
         keys = list(macro["profiles"][0])
         macro["profile_fields"] = keys
         macro["profiles"] = [[p[k] for k in keys] for p in macro["profiles"]]
         result["limits"].append("В каждом профиле МАКРО значения идут в порядке macro.profile_fields.")
-        check(size() <= budget, "Размер сводки всех МАКРО превышает лимит инструмента.")
+        while not fits():
+            check(page and page["shown"] > 1, "Размер сводки всех МАКРО превышает лимит инструмента.")
+            page["profiles"].pop()
     return result
 
 
-def investigate(request, fetch):
+def investigate(request, fetch, *, item_analysis=None):
     step = "input"
     full = isinstance(request, dict) and request.get("output_mode") == "full"
     mode = "full" if full else "percent_only"
-    counts = dict.fromkeys(FIELDS, 0)
+    drill = item_analysis is not None
+    counts = dict.fromkeys(DRILL_FIELDS if drill else FIELDS, 0)
     groups = None
     diagnostics = {}
     try:
-        scope, days = parameters(request)
+        scope, days = parameters(request, drill=drill)
+        codes = request["inspect_macros"] if drill else ()
         step = "knowledge"
         cards = knowledge.load()
         check(knowledge.index(cards) == (knowledge.ROOT / "INDEX.md").read_text(encoding="utf-8"),
               "Указатель базы знаний устарел")
         # Curated prose may contain monetary examples. Only IDs and controlled
         # status labels belong to the external verification format.
-        rules = {c.id: c.body if full else c.status for c in knowledge.select(cards, *scope[:2], ["sales", "funnel"])}
+        topics = ["sales", "funnel"]
         required = {"MP-01", "WEEK-01", "SALES-01", "GP-01", "FUN-01", "FUN-02", "TMZ-01"}
+        if drill:
+            topics.append("sku")
+            required.add("SKU-01")
+        rules = {c.id: c.body if full else c.status for c in knowledge.select(cards, *scope[:2], topics)}
         if scope[:2] == ("CL", "YD"):
             required.add("CL-YD-001")
         if scope[0] == "ЕКОМ":
             required.add("ECOM-01")
         check(required <= rules.keys(), "Не хватает обязательных правил")
         step = "market"
-        data = fetch(step, query(scope, days), LIMIT)
+        data = fetch(step, query(scope, days, codes), LIMIT)
         check(isinstance(data, dict), "MCP: неверный формат ответа")
         check_version(set(), data.get("data_version"))
-        groups = split(data, scope, days, counts, diagnostics)
+        groups = split(data, scope, days, counts, diagnostics, codes)
         # Do not let a sales error in the first returned row hide a missing
         # funnel in the other week. The two sources have independent controls.
         for kind in ("total", "day"):
@@ -472,23 +507,31 @@ def investigate(request, fetch):
                       periods=[[str(days[i]), str(days[i+6])] for i in (0, 7)],
                       checks=dict(days=14, direct_measures=True, ratios=True, macro_totals=True),
                       totals=overview(pair, full), macro=macro, rules=rules,
-                      limits=["Предварительная сверка. Закрытие периодов и финансовый допуск не подтверждены.",
-                              "Обе недели в одном запросе. Не объединять результаты разных запусков.",
+                      limits=["Сверка предварительная. Закрытие недель и допуск не подтверждены.",
+                              "Один запрос. Не смешивай запуски.",
                               p1.PROFIT_LABEL_NOTE,
-                              "Доставка возможна после закрытия недели. Сравни обороты отдельно. Не включай выкупаемость в расчёты, выводы или план недельного расследования.",
-                              "Валовая прибыль факт API указана до расходов на РК. Оценочная себестоимость влияет на расчёт наценки, но ею нельзя объяснять валовую прибыль.",
-                              "Снижение наценки само по себе не доказывает причину динамики валовой прибыли.",
-                              "growth_gap_contribution_pp — вклад МАКРО в рост валовой прибыли минус вклад в рост оборота. Сравни отдельно с потерями валовой прибыли.",
-                              "detected — техническое наблюдение в карточке, не признак ошибки данных.",
-                              "Проценты и средняя цена при неположительном знаменателе не интерпретируются.",
-                              "Все МАКРО по коду. Приоритеты выбирает аналитик. Причины требуют проверки."])
-        result["limits"].append("Исключены все операции кабинетов без названия и с B2B в начале или конце названия.")
+                              "Доставка возможна после закрытия недели. Сравни обороты отдельно. Исключи выкупаемость из анализа и плана проверок.",
+                              "Валовая прибыль до расходов на РК. Не объясняй её динамику наценкой или оценочной себестоимостью.",
+                              "Темп роста валовой прибыли минус темп оборота: gp_minus_revenue_growth_pp — свой разрыв, growth_gap_contribution_pp — вклад в разрыв площадки. Знаки могут отличаться.",
+                              "detected — наблюдение, не ошибка.",
+                              "Для отношений нужен положительный знаменатель.",
+                              "МАКРО по коду. Приоритеты выбирай сам. Проверь причины."])
+        result["limits"].append("Исключены кабинеты без названия и с B2B по краям.")
         if any(t["BlankCreatedRows"] for t in pair):
             result["limits"].append("Строки без order_amount допустимы. Среди них не найдено строк с ненулевым order_qty. Полнота загрузки не подтверждена.")
         if "shows" in info["unavailable_funnel_fields"]:
             result["limits"].append("WB: общие показы недоступны. CTR и конверсии от показов не рассчитывать.")
         if scope[0] == "CL":
-            result["limits"].append("CL: created_schemes — место записи общего созданного оборота, не его принадлежность схеме. Сверь охват каждого оборота отдельно.")
+            result["limits"].append("CL: created_schemes — место записи общего созданного оборота, не его принадлежность.")
+        if drill:
+            step = "items"
+            result["item_profiles"] = item_analysis(groups, days, pair, macros, codes, full, request.get("item_offset", 0))
+            result["checks"]["item_totals"] = True
+            result["limits"].extend([
+                "Товары сверены целиком. Вклады в п.п. относятся к площадке. Доли потерь и роста — внутри МАКРО до компенсаций. share относится ко всему отбору selected, на странице из него показано shown_selected.",
+                "A01 — отрицательная валовая прибыль текущей недели. Проверь возвраты, корректировки и даты. Отсутствие операций не доказывает вывод товара или дефицит.",
+            ])
+            step = "output"
         return bounded(result)
     except FunnelBlock as exc:
         reason = str(exc)
@@ -499,8 +542,10 @@ def investigate(request, fetch):
     except (Block, DataVersionError) as exc:
         reason = str(exc)
     except (ValueError, KeyError, TypeError, OSError, ArithmeticError):
-        reason = {"input": "Проверьте канал, маркетплейс, дату и режим. Дополнительные фильтры запрещены.",
+        reason = {"input": ("Проверьте срез, дату, режим, от одного до трёх кодов МАКРО и смещение." if drill else
+                            "Проверьте канал, маркетплейс, дату и режим. Дополнительные фильтры запрещены."),
                   "knowledge": "Проверьте карточки и указатель.", "market": "Проверьте формат ответа MCP.",
+                  "items": "Не сошлась сверка товаров.",
                   "coverage": "Не сошлась сверка покрытия МАКРО."}.get(step, "Не удалось сверить обзор.")
     if not reason or not all(c.isalpha() or c in " ,.:()−-" for c in reason):
         reason = "Проверка не пройдена. См. этап сверки."

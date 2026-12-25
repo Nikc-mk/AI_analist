@@ -20,6 +20,10 @@ const market = {
   files: [...commonFiles, "analytics/market_dax.py", "analytics/weekly_market.py"],
   stages: ["market"], steps: ["reconcile", "coverage"], defaultMode: "percent_only",
 }
+const marketItems = {
+  ...market, tool: "weekly_market_items", command: [...python, "analytics.market_items"],
+  files: [...market.files, "analytics/market_items.py"], steps: [...market.steps, "items"],
+}
 const marketKeys = ["status", "output_mode", "scope", "periods", "totals", "macro", "rules", "limits",
   "row_counts", "version_checked", "checks", "funnel_checks"]
 const amounts = new Set(["checked_facts", "gp", "cost", "revenue", "delta_gp", "current_gp", "unit_gp",
@@ -36,10 +40,57 @@ const count = n => Number.isSafeInteger(n) && n >= 0
 const schemes = values => Array.isArray(values) && values.length <= 4 && new Set(values).size === values.length &&
   values.every(s => ["C&C", "DBS", "express", "FBS", "FBO", "FBP"].includes(s))
 
-function validMarketCounts(counts) {
+function validMarketCounts(counts, drill) {
   const parts = ["scope", "total", "day", "macro"]
+  if (drill) parts.push("detail", "item")
   return counts && Object.keys(counts).length === parts.length && parts.every(k => count(counts[k])) &&
     Object.values(counts).reduce((a, b) => a + b, 0) <= 10000
+}
+
+function validItemPage(page, input, mode) {
+  const codes = input.inspect_macros
+  if (!page || Object.keys(page).length !== 6 || !Array.isArray(codes) ||
+      !Array.isArray(page.categories) || page.categories.length !== codes.length ||
+      !count(page.count) || page.count > 10000 || !count(page.offset) || page.offset !== (input.item_offset ?? 0) ||
+      !count(page.shown) || page.shown < 1 || page.shown > 32 || !Array.isArray(page.profiles) ||
+      page.profiles.length !== page.shown || page.offset + page.shown > page.count) return false
+  const end = page.offset + page.shown
+  if (page.next_offset !== (end < page.count ? end : null)) return false
+  const labels = ["both", "only_base", "only_current"]
+  const pair = v => Array.isArray(v) && v.length === 2 && v.every(n => n === null || Number.isFinite(n))
+  const scalar = v => v === null || Number.isFinite(v)
+  const exact = (obj, fields) => obj && Object.keys(obj).length === Object.keys(fields).length &&
+    Object.entries(fields).every(([k, valid]) => valid(obj[k]))
+  const shares = { declines_share_pct: scalar, offsets_share_pct: scalar }
+  const metrics = {
+    qty: pair, qty_growth_pct: scalar, gp_sign: pair, gp_minus_revenue_growth_pp: scalar,
+    margin_pct: pair, margin_change_pp: scalar, markup_pct: pair, markup_change_pp: scalar,
+    average_price_growth_pct: scalar, unit_gp_growth_pct: scalar,
+  }
+  if (mode === "full") Object.assign(metrics, { average_price: pair, unit_gp: pair })
+  const categories = page.categories.every((c, i) => exact(c, {
+    ...metrics, key: k => k === codes[i], count, selected: count, share: scalar, target: Number.isFinite,
+    shown: count, shown_selected: count,
+    a01_count: count, presence: p => p && Object.keys(p).length === 3 &&
+      labels.every(k => exact(p[k], { count, ...shares })) &&
+      labels.reduce((sum, k) => sum + p[k].count, 0) === c.count,
+  }) && c.count > 0 && c.selected <= c.count && c.a01_count <= c.count && c.shown <= c.count &&
+    c.shown_selected <= Math.min(c.shown, c.selected))
+  if (!categories || page.categories.reduce((sum, c) => sum + c.count, 0) !== page.count) return false
+  const flag = v => typeof v === "boolean"
+  const profile = {
+    ...metrics, ...shares, key: k => typeof k === "string" && k.length > 0, macro_key: k => codes.includes(k),
+    presence: v => labels.includes(v), in_loss_selection: flag, a01: flag,
+    active_days: v => pair(v) && v.every(n => count(n) && n <= 7),
+    gp_growth_pct: scalar, revenue_growth_pct: scalar, delta_gp_sign: scalar, delta_revenue_sign: scalar,
+    gp_growth_contribution_pp: scalar, revenue_growth_contribution_pp: scalar, growth_gap_contribution_pp: scalar,
+  }
+  if (mode === "full") Object.assign(profile, { gp: pair, revenue: pair, delta_gp: scalar, delta_revenue: scalar })
+  return page.profiles.every(p => exact(p, profile)) && new Set(page.profiles.map(p => p.key)).size === page.shown &&
+    page.categories.every(c => {
+      const shown = page.profiles.filter(p => p.macro_key === c.key)
+      return c.shown === shown.length && c.shown_selected === shown.filter(p => p.in_loss_selection).length
+    })
 }
 
 function validScopeChecks(checks) {
@@ -107,8 +158,14 @@ export function weeklyMarket(...args) {
   return run(market, ...args)
 }
 
+export function weeklyMarketItems(...args) {
+  return run(marketItems, ...args)
+}
+
 async function run(spec, root, input, context, source, authorize) {
   const { tool, command, files, stages } = spec
+  const drill = spec === marketItems
+  const isMarket = spec === market || drill
   if (context.agent !== "build" || typeof authorize !== "function") throw Error(`${tool}: только Build`)
   const audit = []
   const mode = ["percent_only", "full"].includes(input?.output_mode) ? input.output_mode : spec.defaultMode
@@ -160,15 +217,15 @@ async function run(spec, root, input, context, source, authorize) {
         child.stdin.end()
         if (await wait(() => closed) !== 0) break
         if (msg.result.output_mode !== mode || (mode === "percent_only" && hasAmounts(msg.result))) break
-        if (spec === market && !validMarketCounts(msg.result.row_counts)) break
+        if (isMarket && !validMarketCounts(msg.result.row_counts, drill)) break
         if (msg.result.status === "BLOCKED") {
           const { step, reason, row_counts, numeric_formats, gp_checks } = msg.result
-          if (mode === "percent_only" || spec === market) {
+          if (mode === "percent_only" || isMarket) {
             if (![...stages, ...spec.steps, "output", "input", "knowledge"].includes(step)) break
             // Do not forward arbitrary numerical diagnostics from a stale or damaged worker.
             const safe = typeof reason === "string" && /^[\p{L} ,.:()−-]+$/u.test(reason)
               ? reason : "Проверка не пройдена. См. этап, типы полей и результаты сверки."
-            if (spec === market) {
+            if (isMarket) {
               const result = { ...blocked(step, safe), row_counts }
               const scope = msg.result.scope_checks
               if (scope !== undefined) {
@@ -187,9 +244,11 @@ async function run(spec, root, input, context, source, authorize) {
           return { ...blocked(step, reason), row_counts, numeric_formats, gp_checks }
         }
         if (msg.result.status !== "PRELIMINARY" || audit.length !== stages.length) break
-        if (spec === market) {
+        if (isMarket) {
           const { macro, checks } = msg.result
-          if (Object.keys(msg.result).some(key => !marketKeys.includes(key)) || checks?.days !== 14 ||
+          if (drill && (checks?.item_totals !== true || !validItemPage(msg.result.item_profiles, input, mode))) break
+          const keys = drill ? [...marketKeys, "item_profiles"] : marketKeys
+          if (Object.keys(msg.result).some(key => !keys.includes(key)) || checks?.days !== 14 ||
               !validFunnelChecks(msg.result.funnel_checks, false) ||
               checks.direct_measures !== true || checks.ratios !== true || checks.macro_totals !== true ||
               !Array.isArray(macro?.profiles) || !macro.count || macro.count !== macro.profiles.length) break
