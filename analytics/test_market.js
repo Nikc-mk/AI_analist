@@ -49,6 +49,18 @@ test("market item drill verifies the whole pair and releases only item profiles 
   expect(fullRun.calls).toEqual(calls)
 })
 
+test("unit gross profit bridge uses the entire inspected scope without disclosing amounts", async () => {
+  const data = structuredClone(items)
+  data.rows = data.rows.filter(r => !["detail", "item"].includes(r[0]) || r[6] === "A")
+  data.row_count = data.rows.length
+  const { run, calls } = fixture(data, bridge.weeklyMarketItems)
+  const result = await run({ inspect_macros: ["A"] })
+  expect(result.item_profiles.unit_gp_bridge).toEqual({ inspected_qty: [7, 14], other_qty: [7, 7],
+    inspected_qty_share_pct: [50, 66.67], inspected_gp_share_pct: [66.67, 24.24], mix_pp: 11.11, within_pp: -37.78 })
+  expect(calls).toHaveLength(1)
+  expect(JSON.stringify(result)).not.toMatch(/"(gp|revenue|unit_gp|rows)":/)
+})
+
 test("item permissions, required codes, filters and failures are enforced before disclosing results", async () => {
   const data = structuredClone(items)
   const { run, calls, context } = fixture(data, bridge.weeklyMarketItems)
@@ -102,7 +114,7 @@ test("one statement compares calendar, weekdays and pre-base trend; history erro
     status: "PRELIMINARY", row_counts: { hist_total: 43, hist_day: 86, hist_macro: 86 },
     seasonality: {
       calendar: { status: "observed", gp_prior_growth_pct: -50, gp_diff_pp: 0, gp_yoy_pct: [100, 100] },
-      weekdays: { revenue_diff_pp: -3.85 }, trend: { gp_vs_median_pct: [71.43, -14.29] },
+      weekdays: { revenue_diff_pp: -3.85 }, trend: { gp_vs_median_pct: [71.43, -14.29], gp_vs_last_prebase_pct: [0, -50] },
     },
   })
   expect(relative.macro.profiles.find(p => p.key === "A").calendar_gp_diff_pp).toBe(0)
@@ -333,6 +345,7 @@ test("unexpected diagnostic fields from a damaged market worker never reach the 
     const { source: _, audit, ...verified } = await run(input)
     const page = verified.item_profiles
     const badPages = [
+      { ...page, unit_gp_bridge: { raw: 9654321 } },
       { ...page, profiles: [{ ...page.profiles[0], unexpected: "PRIVATE_VALUE" }, ...page.profiles.slice(1)] },
       { ...page, shown: 1 }, { ...page, next_offset: 1 }, { ...page, categories: page.categories.slice(1) },
     ]

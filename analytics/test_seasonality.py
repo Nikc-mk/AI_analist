@@ -86,9 +86,25 @@ class Seasonality(unittest.TestCase):
         self.assertEqual(trend["revenue_vs_median_pct"], [81.82, -9.09])
         self.assertEqual(trend["gp_vs_median_pct"], [71.43, -14.29])
         self.assertEqual(trend["gp_prior_vs_median_pct"], [-42.86, 14.29, -14.29, 71.43])
+        self.assertEqual(trend["revenue_vs_last_prebase_pct"], [0, -50])
+        self.assertEqual(trend["gp_vs_last_prebase_pct"], [0, -50])
         self.assertEqual(result["row_counts"]["hist_total"], 43)
         self.assertEqual(result["row_counts"]["hist_day"], 86)
         self.assertEqual(len(self.calls), 1)
+
+    def test_report_above_median_can_be_below_last_prebase_week(self):
+        data = with_history(fixture(END))
+        trend = self.run_case(data)["seasonality"]["trend"]
+        self.assertGreater(trend["revenue_vs_median_pct"][1], 0)
+        self.assertEqual(trend["revenue_vs_last_prebase_pct"], [-50, -25])
+        self.assertEqual(trend["gp_vs_last_prebase_pct"], [-50, -45])
+        for kind in ("hist_total", "hist_day", "hist_macro"):
+            for r in rows(data, kind):
+                if r[5] >= 20261221:
+                    update(r, GP=0, RawGP=0)
+        trend = self.run_case(data)["seasonality"]["trend"]
+        self.assertEqual(trend["gp_vs_last_prebase_pct"], [None, None])
+        self.assertEqual(trend["revenue_vs_last_prebase_pct"], [-50, -25])
 
     def test_market_seasonality_cannot_be_assigned_to_a_macro_without_history(self):
         result = self.run_case(holiday())

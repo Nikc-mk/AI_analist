@@ -116,6 +116,40 @@ class MarketItems(unittest.TestCase):
         self.assertEqual(result["scope"]["created_cabinets_by_scheme"], {"C&C": [1, 1], "DBS": [1, 1]})
         self.assertNotIn("created_revenue", result["totals"])
 
+    def test_unit_gp_bridge_compares_all_inspected_items_with_rest_of_market(self):
+        # A: 7 -> 14 units, 20 -> 4 per unit. Other: 7 -> 7 units, 10 -> 25 per unit.
+        # Reweighting the base by current volumes gives 50/3 vs 15, actual is 11.
+        for mode in ("full", "percent_only"):
+            result = self.run_case(codes=("A",), output_mode=mode)
+            self.assertEqual(result["item_profiles"]["unit_gp_bridge"], dict(
+                inspected_qty=[7, 14], other_qty=[7, 7], inspected_qty_share_pct=[50, 66.67],
+                inspected_gp_share_pct=[66.67, 24.24], mix_pp=11.11, within_pp=-37.78))
+            self.assertEqual(result["totals"]["unit_gp_growth_pct"], -26.67)
+            self.assertEqual(len(self.calls), 1)
+        # A+B leave zero net units in the other group; "new" has no base.
+        for codes in (("A", "B"), ("new",)):
+            self.assertIsNone(self.run_case(codes=codes)["item_profiles"]["unit_gp_bridge"])
+
+    def test_unit_gp_bridge_is_symmetric_under_exchanging_groups(self):
+        from .market_items import unit_gp_bridge
+        rng = Random(485)
+        for _ in range(100):
+            def group():
+                return [dict(Qty=rng.randint(1, 200), GP=rng.randint(-50, 150), FactRows=1) for _ in range(2)]
+            a, b = group(), group()
+            totals = [{k: left[k] + right[k] for k in left} for left, right in zip(a, b)]
+            x, y = unit_gp_bridge(totals, a), unit_gp_bridge(totals, b)
+            if totals[0]["GP"] <= 0:
+                self.assertIsNone(x)
+                self.assertIsNone(y)
+                continue
+            for k in ("mix_pp", "within_pp"):
+                self.assertEqual(x[k], y[k])
+            base, current = [Fraction(t["GP"], t["Qty"]) for t in totals]
+            self.assertAlmostEqual(x["mix_pp"] + x["within_pp"], float(100 * (current/base - 1)), delta=.010001)
+            if current <= 0:
+                self.assertIsNone(x["inspected_gp_share_pct"][1])
+
     def test_missing_days_and_balancing_errors_do_not_pass(self):
         for field in ("Qty", "Cost", "GP", "Revenue"):
             data = item_fixture()
@@ -234,9 +268,16 @@ class MarketItems(unittest.TestCase):
 
     def test_paged_profiles_are_complete_stable_and_distinct_from_coverage(self):
         data = extra_items(item_fixture(), [-1] * 100 + [50, 50])
+        # B has operations but zero net units. Its profit still contributes
+        # to the inspected group, including on pages with no B profiles.
+        for kind in ("detail", "item"):
+            for row in rows(data, kind, **{"МАКРО код": "B"}):
+                update(row, Qty=0, RawQty=0)
         for mode in ("full", "percent_only"):
             first = self.run_case(data, output_mode=mode)
             page = first["item_profiles"]
+            self.assertEqual(page["unit_gp_bridge"]["inspected_gp_share_pct"], [83.33, 84.85])
+            self.assertEqual(page["unit_gp_bridge"]["mix_pp"], 22.22)
             self.assertLess(page["shown"], page["categories"][0]["selected"])
             self.assertGreaterEqual(page["categories"][0]["share"], .8)
             self.assertLess(page["categories"][0]["shown_selected"], page["categories"][0]["selected"])
@@ -262,6 +303,7 @@ class MarketItems(unittest.TestCase):
                 if page["next_offset"] is None:
                     break
                 first = self.run_case(data, output_mode=mode, item_offset=page["next_offset"])
+                self.assertEqual(first["item_profiles"]["unit_gp_bridge"], page["unit_gp_bridge"])
             self.assertEqual(len(seen), 106)
             self.assertEqual(self.run_case(data, output_mode=mode, item_offset=106)["status"], "BLOCKED")
 

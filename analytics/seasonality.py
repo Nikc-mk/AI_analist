@@ -62,6 +62,7 @@ def comparison(current, past, trend, *, market=False):
             result[name + "_vs_median_pct"] = [rounded(growth(reference, v)) for v in now]
             if market:
                 result[name + "_prior_vs_median_pct"] = [rounded(growth(reference, v)) for v in prior]
+                result[name + "_vs_last_prebase_pct"] = [rounded(growth(prior[-1], v)) for v in now]
         else:
             rate, reference = growth(*now), growth(*prior)
             result[name + "_prior_growth_pct"] = rounded(reference)

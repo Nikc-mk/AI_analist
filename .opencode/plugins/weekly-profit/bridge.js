@@ -93,7 +93,10 @@ function validMarketProfiles({ seasonality, macro, totals }, mode) {
       }
     }
     for (const [k, valid] of Object.entries(fields)) profile[label + "_" + k] = valid
-    if (trend) Object.assign(fields, { revenue_prior_vs_median_pct: series(4), gp_prior_vs_median_pct: series(4) })
+    if (trend) Object.assign(fields, {
+      revenue_prior_vs_median_pct: series(4), gp_prior_vs_median_pct: series(4),
+      revenue_vs_last_prebase_pct: pair, gp_vs_last_prebase_pct: pair,
+    })
     if (Object.keys(ref).length !== 3 + Object.keys(fields).length ||
         !Object.entries(fields).every(([k, valid]) => valid(ref[k]))) return false
   }
@@ -107,13 +110,20 @@ function validMarketProfiles({ seasonality, macro, totals }, mode) {
 
 function validItemPage(page, input, mode) {
   const codes = input.inspect_macros
-  if (!page || Object.keys(page).length !== 6 || !Array.isArray(codes) ||
+  if (!page || Object.keys(page).length !== 7 || !Array.isArray(codes) ||
       !Array.isArray(page.categories) || page.categories.length !== codes.length ||
       !count(page.count) || page.count > 10000 || !count(page.offset) || page.offset !== (input.item_offset ?? 0) ||
       !count(page.shown) || page.shown < 1 || page.shown > 32 || !Array.isArray(page.profiles) ||
       page.profiles.length !== page.shown || page.offset + page.shown > page.count) return false
   const end = page.offset + page.shown
   if (page.next_offset !== (end < page.count ? end : null)) return false
+  const positiveQty = v => pair(v) && v.every(n => n > 0)
+  if (page.unit_gp_bridge !== null && !exact(page.unit_gp_bridge, {
+    inspected_qty: positiveQty, other_qty: positiveQty,
+    inspected_qty_share_pct: v => pair(v) && v.every(n => n !== null && n >= 0 && n <= 100),
+    inspected_gp_share_pct: v => pair(v) && v[0] !== null,
+    mix_pp: Number.isFinite, within_pp: Number.isFinite,
+  })) return false
   const labels = ["both", "only_base", "only_current"]
   const shares = { declines_share_pct: scalar, offsets_share_pct: scalar }
   const metrics = {

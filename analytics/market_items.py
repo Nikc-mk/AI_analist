@@ -1,5 +1,6 @@
 """Reconcile selected categories down to common product IDs in the market statement."""
 from collections import defaultdict
+from fractions import Fraction
 from itertools import zip_longest
 import json
 import sys
@@ -80,12 +81,9 @@ def interleave(lists):
         yield from (x for x in group if x is not None)
 
 
-def category(code, control, items, active, pair, macro, full):
+def category(code, reference, items, active, pair, macro, full):
     partition = market.profiles(pair, items, full, control=macro)
     profiles = {p["key"]: p for p in partition.pop("profiles")}
-    # Keep the same turnover and profit references as the overview, including
-    # when the independent detail control differs by less than a cent.
-    reference = [r | m if r else None for r, m in zip(control, macro, strict=True)]
     info = dict(key=code, **partition, **metrics(reference, full))
     rates = {k: market.growth(*(r[k] if r else None for r in reference)) for k in ("Revenue", "GP")}
     info["gp_minus_revenue_growth_pp"] = rounded(market.growth_gap(rates))
@@ -130,15 +128,49 @@ def category(code, control, items, active, pair, macro, full):
     return info, [profiles[k] for k in order] + [p for k, p in profiles.items() if k not in order]
 
 
+def unit_gp_bridge(pair, inspected):
+    """Reweight two groups at base unit values, then change their unit values."""
+    if pair[0]["GP"] <= 0 or any(not 0 < part["FactRows"] < total["FactRows"] or
+                               not 0 < part["Qty"] < total["Qty"]
+                               for total, part in zip(pair, inspected, strict=True)):
+        return None
+
+    qty = [Fraction(r["Qty"]) for r in pair]
+    gp = [Fraction(r["GP"]) for r in pair]
+    chosen = [Fraction(r["Qty"]) for r in inspected]
+    profit = [Fraction(r["GP"]) for r in inspected]
+    other = [qty[i] - chosen[i] for i in (0, 1)]
+    weights = [chosen[i] / qty[i] for i in (0, 1)]
+    u0, u1 = [profit[i] / chosen[i] for i in (0, 1)]
+    v0, v1 = [(gp[i] - profit[i]) / other[i] for i in (0, 1)]
+    base = gp[0] / qty[0]
+    mix = (weights[1] - weights[0]) * (u0 - v0)
+    within = weights[1] * (u1 - u0) + (1 - weights[1]) * (v1 - v0)
+    check(base + mix + within == gp[1] / qty[1], "Не сходится изменение валовой прибыли на единицу")
+    return dict(inspected_qty=list(map(float, chosen)), other_qty=list(map(float, other)),
+                inspected_qty_share_pct=[rounded(100 * w) for w in weights],
+                inspected_gp_share_pct=[rounded(100 * profit[i] / gp[i]) if gp[i] > 0 else None for i in (0, 1)],
+                mix_pp=rounded(100 * mix / base), within_pp=rounded(100 * within / base))
+
+
 def analyze(groups, days, pair, macros, codes, full, offset):
     categories, lists = [], []
+    inspected = [[], []]
     for code, control, items, active in observations(groups, days, macros, codes):
-        info, profiles = category(code, control, items, active, pair, macros[code], full)
+        # Use the overview's revenue and profit even for sub-cent differences
+        # in the independent detail control. Quantities come from the detail.
+        reference = [r | m if r else None for r, m in zip(control, macros[code], strict=True)]
+        for week, row in zip(inspected, reference, strict=True):
+            if row:
+                week.append(row)
+        info, profiles = category(code, reference, items, active, pair, macros[code], full)
         categories.append(info)
         lists.append(profiles)
+    totals = [market.aggregate(week, ("Qty", "GP", "FactRows")) for week in inspected]
     ordered = list(interleave(lists))
     check(offset < len(ordered), "Нет товаров по указанному смещению")
-    return dict(categories=categories, count=len(ordered), offset=offset, profiles=ordered[offset:offset+MAX_ITEMS])
+    return dict(categories=categories, unit_gp_bridge=unit_gp_bridge(pair, totals),
+                count=len(ordered), offset=offset, profiles=ordered[offset:offset+MAX_ITEMS])
 
 
 def investigate(request, fetch):
